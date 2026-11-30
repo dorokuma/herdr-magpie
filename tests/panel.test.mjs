@@ -76,11 +76,13 @@ test("the update pill: only when a newer release exists, right after the title",
   o.upd.latest = "1.2.3";
   assert.equal(find(o.render(cx), "mod-update"), null, "on the latest release: no pill");
   assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v1.2.3"], "subtle version badge sits next to the title");
-  assert.deepEqual(draw().slice(0, 3), ["Magpie", "v1.2.3", o.remoteLabel], "version badge follows title directly with no separator dot");
+  assert.deepEqual(texts(find(o.render(cx), "open-magpie")), ["Magpie", "↗"], "launch control sits directly on Magpie title with jump arrow");
+  assert.match(find(o.render(cx), "open-magpie").__node.args.tooltip, /localhost · 127\.0\.0\.1:3425/);
+  assert.deepEqual(draw().slice(0, 4), ["Magpie", "↗", "v1.2.3", "mods/routing/icons/refresh.svg"], "version badge and refresh icon follow Magpie ↗ directly with no inline host clutter");
 
   o.upd.latest = "1.3.0";
   assert.equal(find(o.render(cx), "mod-version"), null, "version badge yields to update pill");
-  assert.deepEqual(draw().slice(0, 4), ["Magpie", "·", "mods/routing/icons/update.svg", "Update 1.3.0"]);
+  assert.deepEqual(draw().slice(0, 5), ["Magpie", "↗", "·", "mods/routing/icons/update.svg", "Update 1.3.0"]);
 
   o.updateBusy = true;
   assert.ok(texts(find(o.render(cx), "mod-update")).includes("Updating…"));
@@ -89,7 +91,7 @@ test("the update pill: only when a newer release exists, right after the title",
   o.modVersion = "";
   assert.equal(find(o.render(cx), "mod-update"), null, "version unknown: never guesses");
   assert.equal(find(o.render(cx), "mod-version"), null, "version unknown: no version badge");
-  assert.deepEqual(draw().slice(0, 2), ["Magpie", o.remoteLabel]);
+  assert.deepEqual(draw().slice(0, 3), ["Magpie", "↗", "mods/routing/icons/refresh.svg"]);
   o.modVersion = "2.0.0";
   assert.equal(find(o.render(cx), "mod-update"), null, "a build ahead of the latest release: no pill");
   assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v2.0.0"]);
@@ -119,20 +121,27 @@ test("version badge visibility across offline, narrow-profile, non-ready, and ch
   assert.deepEqual(texts(find(o.render(cx), "mod-version")), ["v0.7.1"], "visible even while gateway is offline");
   o.offline = "";
 
-  o.profiles = [{ name: "default" }];
-  o.size = { width: 295, height: 200 };
-  assert.equal(find(o.render(cx), "mod-version"), null, "yields on narrow panels when profiles control is shown");
-
+  o.profiles = [{ name: "Default" }];
   o.remoteLabel = "localhost · 127.0.0.1:3425";
+  o.size = { width: 185, height: 200 };
+  assert.equal(find(o.render(cx), "mod-version"), null, "yields on ultra-narrow panels (< 190px) when profiles control is shown");
+
+  o.size = { width: 246, height: 200 };
+  const narrowProfTree = o.render(cx);
+  assert.deepEqual(texts(find(narrowProfTree, "mod-version")), ["v0.7.1"], "stays visible at narrow sidebar width (246px) alongside profiles control");
+  assert.deepEqual(texts(find(narrowProfTree, "open-magpie")), ["Magpie", "↗"], "title carries compact launch arrow while full address lives in hover tooltip");
+  assert.match(find(narrowProfTree, "open-magpie").__node.args.tooltip, /localhost · 127\.0\.0\.1:3425/);
+  assert.notEqual(find(narrowProfTree, "profile-toggle"), null);
+
   o.size = { width: 325, height: 200 };
   o.upd.latest = "0.7.1";
   const midTree = o.render(cx);
   assert.deepEqual(texts(find(midTree, "mod-version")), ["v0.7.1"], "visible at 310..339px");
-  assert.equal(texts(find(midTree, "open-magpie"))[0], ":3425", "host compacts at < 340px when version badge & profile toggle share the header");
 
   o.size = { width: 340, height: 200 };
   o.updateChecking = true;
-  const checkingBadge = find(o.render(cx), "mod-version");
+  const checkingTree = o.render(cx);
+  const checkingBadge = find(checkingTree, "mod-version");
   assert.deepEqual(texts(checkingBadge), ["v0.7.1…"]);
   assert.match(checkingBadge.__node.args.tooltip, /Checking for updates…/);
   assert.ok(!checkingBadge.__node.methods.has("cursor_pointer"));
@@ -186,7 +195,29 @@ test("version badge, update pill, masked toggle, and footer refresh carry inform
   assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking ON/);
   o.masked = false;
   assert.match(find(o.render(cx), "toggle-masked").__node.args.tooltip, /Privacy masking OFF/);
-  assert.equal(find(o.render(cx), "refresh-all").__node.args.tooltip, "Refresh trace, quotas & check updates");
+
+  const drawn = texts(o.render(cx));
+  const refreshBtn = find(o.render(cx), "refresh-all");
+  assert.deepEqual(texts(refreshBtn), ["mods/routing/icons/refresh.svg"], "header refresh uses vector SVG instead of Unicode glyph");
+  assert.ok(drawn.indexOf("mods/routing/icons/refresh.svg") < drawn.indexOf("Agent Quota"), "refresh-all sits in the top header ahead of Agent Quota");
+  assert.equal(refreshBtn.__node.args.tooltip, "Refresh trace, quotas & check updates");
+
+  o.traceBusy = true;
+  assert.equal(find(o.render(cx), "refresh-all").__node.args.tooltip, "Refreshing…");
+  o.traceBusy = false;
+
+  const quotaRefreshBtn = find(o.render(cx), "quota-refresh");
+  assert.deepEqual(texts(quotaRefreshBtn), ["mods/routing/icons/refresh.svg"], "quota refresh uses the same vector SVG icon");
+  assert.equal(quotaRefreshBtn.__node.args.tooltip, "Refresh quotas");
+  o.quotaBusy = true;
+  assert.equal(find(o.render(cx), "quota-refresh").__node.args.tooltip, "Refreshing quotas…");
+  o.quotaBusy = false;
+
+  const alertsOn = find(o.render(cx), "toggle-alerts");
+  assert.deepEqual(texts(alertsOn), ["mods/routing/icons/bell.svg", "Alerts"]);
+  o.alertsEnabled = false;
+  const alertsMuted = find(o.render(cx), "toggle-alerts");
+  assert.deepEqual(texts(alertsMuted), ["mods/routing/icons/bell-off.svg", "Muted"]);
 });
 
 test("the demo still shows cache hits, tok/s and a multi-account two-window quota", async () => {
