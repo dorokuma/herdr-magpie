@@ -210,6 +210,7 @@ export default class Routing extends View {
     this.expandedRouteId = null;
     this.requestsScroll = ScrollHandle.new();
     this.masked = true;
+    this.loadMaskedPrefs();
     /** @type {Record<string, any>} */
     this.quotas = {};
     this.quotasAt = 0;
@@ -1443,7 +1444,7 @@ export default class Routing extends View {
       .cursor_pointer()
       .hover(s => s.bg(t.hover).text_color(t.foreground))
       .tooltip(this.masked ? "Privacy masking ON — click to reveal account names, plans & usage" : "Privacy masking OFF — click to mask account names, plans & usage")
-      .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.masked = !this.masked; this.notifyAll(cx2); })
+      .on_click((_, cx2) => { cx2?.stop_propagation?.(); this.toggleMasked(cx2); })
       .child(svg(`mods/routing/icons/${this.masked ? "eye-off" : "eye"}.svg`).size(11).flex_none().text_color(color))
       .child(div().text_size(9.5).flex_none().child(this.masked ? "Masked" : "Shown"));
   }

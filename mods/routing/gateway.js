@@ -1018,6 +1018,27 @@ export const gatewayMethods = {
     }
   },
 
+  loadMaskedPrefs() {
+    try {
+      const v = typeof localStorage !== "undefined" ? localStorage.getItem("routing.masked") : null;
+      if (v === "false" || v === "0") this.masked = false;
+      else if (v === "true" || v === "1") this.masked = true;
+    } catch (_) { /* ignore storage errors */ }
+  },
+
+  saveMaskedPrefs() {
+    if (this.demo) return;
+    try {
+      if (typeof localStorage !== "undefined") localStorage.setItem("routing.masked", this.masked ? "true" : "false");
+    } catch (_) { /* ignore storage errors */ }
+  },
+
+  toggleMasked(cx) {
+    this.masked = !this.masked;
+    this.saveMaskedPrefs();
+    this.notifyAll(cx);
+  },
+
   async runMagpieCli(args, timeout = 12000) {
     if (!this.remote && this.isWindows()) {
       return exec("magpie", args, this.execOpts(timeout));

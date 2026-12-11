@@ -612,6 +612,34 @@ test("a demo stage folds as demo.json says and never touches the person's own fo
   assert.deepEqual(JSON.parse(store.data.get("routing.quotaPrefs")).expandedProviders, ["my-provider", "devin"]);
 });
 
+test("the Masked/Shown toggle persists across reloads, defaults to masked, and never writes in demo mode", async () => {
+  const store = storage();
+  const m = await loadMod({ home: ROOT, store });
+  const o = m.make({ loaded: true, offline: "", configReady: true });
+  assert.equal(o.masked, true, "fresh install is masked");
+  assert.equal(store.data.has("routing.masked"), false);
+
+  find(o.render(m.cx), "toggle-masked").__node.args.on_click({}, m.cx);
+  assert.equal(o.masked, false);
+  assert.equal(store.data.get("routing.masked"), "false");
+  assert.equal(m.make().masked, false, "a reloaded panel restores Shown");
+
+  find(o.render(m.cx), "toggle-masked").__node.args.on_click({}, m.cx);
+  assert.equal(o.masked, true);
+  assert.equal(store.data.get("routing.masked"), "true");
+  assert.equal(m.make().masked, true, "a reloaded panel restores Masked");
+
+  store.data.set("routing.masked", "garbage");
+  assert.equal(m.make().masked, true, "an unreadable stored value stays masked");
+
+  const demoStore = storage();
+  const dm = await loadMod({ home: ROOT, store: demoStore });
+  const d = dm.make({ demo: true, loaded: true, offline: "", configReady: true });
+  d.toggleMasked(dm.cx);
+  assert.equal(d.masked, false, "demo toggle still updates the live view");
+  assert.equal(demoStore.data.has("routing.masked"), false, "demo mode never writes the preference");
+});
+
 test("before the gateway answers, the panel says so instead of drawing a stage", async () => {
   const m = await loadMod();
   const o = m.make();
@@ -1749,12 +1777,25 @@ test("request list compact kind chips, monochrome icon hue, interactive detail t
   assert.equal(macTime.__node.args.text_size, 9.5);
   assert.equal(o.timeTextW("10:31:14"), 46, "JetBrains Mono 9.5px reserves exact 46px width for 8-char timestamp");
 
+  // Request-row stats and expanded-detail metrics share the timestamp's font so digits line up
+  const doneStat = find(routingTree, "req-stat-703");
+  assert.equal(doneStat.__node.args.font_family, "JetBrains Mono");
+  assert.equal(doneStat.__node.args.text_size, 9.5);
+  const detailMetrics = find(routingTree, "detail-metrics-703");
+  assert.ok(detailMetrics, "expanded detail renders metrics line");
+  assert.equal(detailMetrics.__node.args.font_family, "JetBrains Mono");
+
   const mWin = await loadMod({ window: () => ({ platform: "windows" }) });
   const oWin = mWin.make({ loaded: true, offline: "", configReady: true });
   oWin.routes.set(1, { id: 1, agent: "codex", time: t0, done: true, status: 200, tries: [{ id: "codex", name: "ChatGPT", done: true, status: 200 }] });
   const winTime = find(oWin.render(mWin.cx), "req-time-1");
   assert.equal(winTime.__node.args.font_family, "JetBrains Mono");
   assert.equal(winTime.__node.args.text_size, 9.5);
+  oWin.routes.set(2, { id: 2, agent: "codex", time: new Date().toISOString(), done: false, tries: [{ id: "codex", name: "ChatGPT", done: false }] });
+  const liveStat = find(oWin.render(mWin.cx), "req-stat-2");
+  assert.ok(liveStat, "in-flight row renders elapsed stat");
+  assert.equal(liveStat.__node.args.font_family, "JetBrains Mono");
+  assert.equal(liveStat.__node.args.text_size, 9.5);
 
   const mLin = await loadMod({ window: () => null });
   const oLin = mLin.make({ loaded: true, offline: "", configReady: true });
