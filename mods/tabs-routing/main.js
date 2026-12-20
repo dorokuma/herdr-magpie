@@ -96,17 +96,26 @@ function parseSavedPanels(raw) {
 }
 
 export default class Tabs extends View {
-  init() {
+  /** @param {any} _props @param {any} [cx] */
+  init(_props, cx = null) {
+    /** @type {any} */
+    this._initCx = cx || null;
     /** @type {string | null} */
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.swipe = { acc: 0, steps: 0, at: 0, last: 0 };
     /** @type {{ wantHidden: boolean } | null} */
     this.pendingMargin = null;
+    /** @type {any} */
+    this._pendingMarginTimer = null;
     /** @type {{ key: string, mode: "hide" | "rail", targetPx: number } | null} */
     this.pendingSidebar = null;
+    /** @type {any} */
+    this._pendingSidebarTimer = null;
     /** @type {{ want: string | null } | null} */
     this.pending = null;
+    /** @type {any} */
+    this._pendingPanelTimer = null;
     /** @type {string | undefined} */
     this.selected = undefined;
     /** @type {number | undefined} */
@@ -132,7 +141,35 @@ export default class Tabs extends View {
 
   close() {
     this._closed = true;
+    for (const k of ["_pendingPanelTimer", "_pendingSidebarTimer", "_pendingMarginTimer"]) {
+      try { this[k]?.cancel?.(); } catch (_) {}
+      this[k] = null;
+    }
+    this._initCx = null;
     try { this.scroll?.release?.(); } catch (_) {}
+  }
+
+  /** @param {string} field */
+  _clearPendingTimer(field) {
+    try { this[field]?.cancel?.(); } catch (_) {}
+    this[field] = null;
+  }
+
+  /**
+   * @param {string} field
+   * @param {any} cx
+   * @param {(cx2: any) => void} fn
+   */
+  _armPendingTimer(field, cx, fn) {
+    this._clearPendingTimer(field);
+    const timerCx = this._initCx || cx;
+    if (typeof timerCx?.timer?.after === "function") {
+      try {
+        this[field] = timerCx.timer.after(1000, fn) || null;
+      } catch (_) {
+        this[field] = null;
+      }
+    }
   }
 
   /**
@@ -157,12 +194,24 @@ export default class Tabs extends View {
   /**
    * @param {string} space
    * @param {string | null} value
+   * @param {string[] | null} [liveSpaceIds]
    */
-  savePanel(space, value) {
+  savePanel(space, value, liveSpaceIds = null) {
     if (checking()) return;
     const panels = this.getSavedPanels(true);
-    if (panels[space] === value) return;
-    const next = { ...panels, [space]: value };
+    const hasKey = Object.prototype.hasOwnProperty.call(panels, space);
+    if (value === null && !hasKey) return;
+    if (hasKey && panels[space] === value) return;
+    /** @type {Record<string, any>} */
+    const next = {};
+    const liveSet = Array.isArray(liveSpaceIds) && liveSpaceIds.length > 0 ? new Set(liveSpaceIds) : null;
+    for (const [k, v] of Object.entries(panels)) {
+      if (v === null || v === undefined) continue;
+      if (liveSet && k !== space && !liveSet.has(k)) continue;
+      next[k] = v;
+    }
+    if (value === null) delete next[space];
+    else next[space] = value;
     const json = JSON.stringify(next);
     try {
       localStorage.setItem("panels", json);
@@ -178,14 +227,12 @@ export default class Tabs extends View {
   showPanel(value, cx) {
     const pending = { want: value };
     this.pending = pending;
-    // The commands and a reset can both land before the next paint.
-    try {
-      cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
-        if (this._closed || this.pending !== pending) return;
-        this.pending = null;
-        try { cx2?.notify?.(); } catch (_) {}
-      });
-    } catch (_) {}
+    this._armPendingTimer("_pendingPanelTimer", cx, (cx2) => {
+      if (this._closed || this.pending !== pending) return;
+      this.pending = null;
+      this._pendingPanelTimer = null;
+      try { cx2?.notify?.(); } catch (_) {}
+    });
     if (value) {
       run("layout.select", { stack: "panel-body", child: value });
       run("layout.show", { id: "panel" });
@@ -198,9 +245,10 @@ export default class Tabs extends View {
    * @param {any} space
    * @param {string | null} value
    * @param {any} cx
+   * @param {string[] | null} [liveSpaceIds]
    */
-  choosePanel(space, value, cx) {
-    if (space) this.savePanel(space.id, value);
+  choosePanel(space, value, cx, liveSpaceIds = null) {
+    if (space) this.savePanel(space.id, value, liveSpaceIds);
     this.showPanel(value, cx);
   }
 
@@ -221,6 +269,7 @@ export default class Tabs extends View {
         : (!sidebar.hidden && width === p.targetPx);
       if (p.mode !== mode || converged) {
         this.pendingSidebar = null;
+        this._clearPendingTimer("_pendingSidebarTimer");
       }
     }
 
@@ -234,13 +283,12 @@ export default class Tabs extends View {
       /** @type {{ key: string, mode: "hide" | "rail", targetPx: number }} */
       const pendingSidebar = { key: wantKey, mode: pendMode, targetPx };
       this.pendingSidebar = pendingSidebar;
-      try {
-        cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
-          if (this._closed || this.pendingSidebar !== pendingSidebar) return;
-          this.pendingSidebar = null;
-          try { cx2?.notify?.(); } catch (_) {}
-        });
-      } catch (_) {}
+      this._armPendingTimer("_pendingSidebarTimer", cx, (cx2) => {
+        if (this._closed || this.pendingSidebar !== pendingSidebar) return;
+        this.pendingSidebar = null;
+        this._pendingSidebarTimer = null;
+        try { cx2?.notify?.(); } catch (_) {}
+      });
       return true;
     };
 
@@ -296,8 +344,9 @@ export default class Tabs extends View {
    * @param {any} body
    * @param {string[]} enabled
    * @param {any} cx
+   * @param {string[] | null} [liveSpaceIds]
    */
-  syncPanel(space, panel, body, enabled, cx) {
+  syncPanel(space, panel, body, enabled, cx, liveSpaceIds = null) {
     if (!space || !panel) return;
     const now = shownPanel(panel, body);
     const switching = space.id !== this.space && this.space !== undefined;
@@ -305,6 +354,7 @@ export default class Tabs extends View {
     if (space.id !== this.space) {
       this.space = space.id;
       this.pending = null;
+      this._clearPendingTimer("_pendingPanelTimer");
       const want = enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
@@ -313,9 +363,12 @@ export default class Tabs extends View {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    // Keep choices for panels available in a different composition.
-    if (stored !== now && (now !== null || typeof stored !== "string" || enabled.includes(stored))) {
-      this.savePanel(space.id, now);
+    this._clearPendingTimer("_pendingPanelTimer");
+    // Keep choices for panels available in a different composition, and skip
+    // persisting null for spaces that have never opened a side panel.
+    const wantStore = stored === undefined ? null : stored;
+    if (wantStore !== now && (now !== null || typeof stored !== "string" || enabled.includes(stored))) {
+      this.savePanel(space.id, now, liveSpaceIds);
     }
   }
 
@@ -324,7 +377,9 @@ export default class Tabs extends View {
     this._renderGen += 1;
     const renderGen = this._renderGen;
     const t = /** @type {Record<string, import("gpui-kit").Color>} */ (theme());
-    const space = spaces().find(p => p.active);
+    const allSpaces = spaces();
+    const liveSpaceIds = allSpaces.map(s => s.id);
+    const space = allSpaces.find(p => p.active);
     const shown = space?.tabs ?? [];
     const active = shown.findIndex(tab => tab.active);
     const selected = shown[active]?.id;
@@ -368,18 +423,18 @@ export default class Tabs extends View {
       const actualHidden = Boolean(leftMargin.hidden);
       if (this.pendingMargin && this.pendingMargin.wantHidden === actualHidden) {
         this.pendingMargin = null;
+        this._clearPendingTimer("_pendingMarginTimer");
       }
       if (actualHidden !== wantHidden && this.pendingMargin?.wantHidden !== wantHidden) {
         /** @type {{ wantHidden: boolean }} */
         const pendingMargin = { wantHidden };
         this.pendingMargin = pendingMargin;
-        try {
-          cx?.timer?.after?.(1000, (/** @type {any} */ cx2) => {
-            if (this._closed || this.pendingMargin !== pendingMargin) return;
-            this.pendingMargin = null;
-            try { cx2?.notify?.(); } catch (_) {}
-          });
-        } catch (_) {}
+        this._armPendingTimer("_pendingMarginTimer", cx, (cx2) => {
+          if (this._closed || this.pendingMargin !== pendingMargin) return;
+          this.pendingMargin = null;
+          this._pendingMarginTimer = null;
+          try { cx2?.notify?.(); } catch (_) {}
+        });
         run(wantHidden ? "layout.hide" : "layout.show", { id: "sheet-left-margin" });
       }
     }
@@ -491,7 +546,7 @@ export default class Tabs extends View {
         .when(c.active && !compact, el => el.child(foot("right").right(0)));
     };
     const panel = findNode(root, "panel"), body = findNode(root, "panel-body");
-    this.syncPanel(space, panel, body, enabled, cx);
+    this.syncPanel(space, panel, body, enabled, cx, liveSpaceIds);
     /**
      * @param {string} id
      * @param {string} label
@@ -503,7 +558,7 @@ export default class Tabs extends View {
         .accessibility_label(label).when(!panelLabels, el => el.tooltip(label))
         .text_size(12.5).when(on, el => el.bg(t.selected)).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
+        .on_click((_e, cx) => this.choosePanel(space, on ? null : id, cx, liveSpaceIds)).child(svg(icon).size(14)).when(panelLabels, el => el.child(label));
     };
     /** @param {string} name */
     const windowIcon = name => svg(`mods/tabs-routing/win-${name}.svg`).size(windows && !compact ? 16 : 14);

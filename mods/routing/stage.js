@@ -142,7 +142,13 @@ export const stageMethods = {
     const prevAccounts = this.accounts;
     this.agents = this.stable(prevAgents, agents, "id", MAX_AGENTS);
     this.accounts = this.stable(prevAccounts, accounts, "key", MAX_ACCOUNTS);
-    if (this.agents !== prevAgents) this._agentIdxCache = null;
+    if (this.agents !== prevAgents) {
+      this._agentIdxCache = null;
+      if (this.agentMenu) {
+        const li = this.agentIndex(this.agentMenu.agent);
+        if (li >= 0) this.agentMenu.rowIndex = li;
+      }
+    }
     if (this.accounts !== prevAccounts) this._acctIdxCache = null;
     if (this.agents !== prevAgents || this.accounts !== prevAccounts) {
       this._geoCache = null;
@@ -776,9 +782,10 @@ export const stageMethods = {
   advance(f, now) {
     const r = this.routes.get(f.id);
     if (!r) { f.state = "gone"; return; }
-    // No outbound bird needs to land in stream: retire short completed
-    // requests on their next frame, not after an invisible flight.
-    if (this.stageStyle === "stream" && r.done && f.state === "fly" && f.phase === "out") f.state = "held";
+    if (f.state === "fly" && now < f.t0) f.t0 = now;
+    // No outbound bird needs to land in stream/minimal/magpie: retire short
+    // completed requests on their next frame, not after an invisible flight.
+    if (r.done && f.state === "fly" && f.phase === "out") f.state = "held";
     switch (f.state) {
       case "wait": {
         if (f.tryIndex < (r.tries?.length || 0)) this.beginTry(f, r);
@@ -818,11 +825,7 @@ export const stageMethods = {
         const ok = tr.status >= 200 && tr.status < 400;
         if (ok) {
           if (!r.done) { f.state = "waitDone"; return; }
-          if (this.stageStyle === "stream") { f.state = "gone"; return; }
-          if (!this.backSegs(f)) { f.state = "gone"; return; }
-          this.flyTo(f, () => this.backSegs(f) || [], "back",
-            (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: false, bird: "res" });
-          return;
+          f.state = "gone"; return;
         }
         this.shakes.set(f.seat, now);
         const last = f.tryIndex >= (r.tries?.length || 0) - 1;
@@ -833,20 +836,13 @@ export const stageMethods = {
           this.flyTo(f, () => this.retrySegs(f, f.prevSeat) || [], "retry",
             (/** @type {number} */ L) => Math.max(1600, Math.min(6400, 4400 * L / 400)), { back: true, err: true, bird: "res" });
         } else {
-          if (this.stageStyle === "stream") { f.state = "gone"; return; }
-          if (!this.backSegs(f)) { f.state = "gone"; return; }
-          this.flyTo(f, () => this.backSegs(f) || [], "back",
-            (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: true, bird: "res" });
+          f.state = "gone"; return;
         }
         return;
       }
       case "waitDone": {
         if (!r.done) return;
-        if (this.stageStyle === "stream") { f.state = "gone"; return; }
-        if (!this.backSegs(f)) { f.state = "gone"; return; }
-        this.flyTo(f, () => this.backSegs(f) || [], "back",
-          (/** @type {number} */ L) => Math.max(1680, Math.min(7200, 5600 * L / 900)), { back: true, err: false, bird: "res" });
-        return;
+        f.state = "gone"; return;
       }
     }
   },
@@ -1803,13 +1799,15 @@ export const stageMethods = {
 
       const { rowNameMax, nameTxt, modelTxt } = spec;
 
+      const pillBg = selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : sf.stagePillBg;
+      const dimmedPill = !hot && pillOp < 0.999 && !hovered && !selected;
       children.push(h_flex().id(`acct-pill-${a.key}`).absolute().left(b.x1 + shake(a.key)).top(b.cy - 13)
         .w(pillW).h(26).overflow_hidden()
         .items_center().px(PAD_X).rounded(7).cursor_pointer()
-        .bg(selected ? t.selected : hot ? rgba(hotColor, 0.07) : hovered ? t.raised : sf.stagePillBg)
+        .bg(pillBg)
         .border(1)
         .border_color(errShake ? pal.err : selected ? t.accent : hot ? rgba(hot, 0.75) : hovered ? t.selected : t.border)
-        .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
+        .when(dimmedPill, el => el.opacity(pillOp))
         .on_hover((isOn, cx2) => {
           const prev = this.hoveredAcct;
           if (isOn) this.hoveredAcct = a.key;
@@ -1848,20 +1846,27 @@ export const stageMethods = {
       const rawSeatPlan = !this.masked ? this.resolveSeatPlan(a) : "";
       const cornerSpec = rawSeatPlan ? planTierSpec(rawSeatPlan, pal.light) : null;
       if (cornerSpec && cornerSpec.corner && pillW >= 84) {
-        const pipW = Math.ceil(cornerSpec.corner.length * 4.5) + 6;
-        const pipLeft = Math.round(b.x1 + shake(a.key) + pillW - pipW - 6);
+        const pipRight = Math.round(g.W - (b.x1 + shake(a.key) + pillW) + 8);
         // Integer-pixel row: h(10) straddles the cy-13 pill top edge exactly 50/50
         // and stays inside the stage band even at the tightest n=6 row gap.
         const pipTop = b.cy - 18;
-        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().left(pipLeft).top(pipTop)
-          .h(10).px(3).rounded(3).items_center().justify_center()
+        const needNotchFill = pillBg !== sf.cardBg;
+        children.push(h_flex().id(`acct-plan-${a.key}`).absolute().right(pipRight).top(pipTop)
+          .h(10).px(3).rounded(3).items_center().justify_center().overflow_hidden()
           .bg(/** @type {import("gpui-kit").Color} */ (sf.cardBg))
+          // Upper half stays card-colored over the broken pill border; when the
+          // pill fill differs from cardBg (bare / selected / hovered / hot), a
+          // lower strip matches the pill's real fill underneath the text.
+          .when(needNotchFill, el => el.child(
+            div().absolute().left(0).right(0).bottom(0).h(4)
+              .bg(/** @type {import("gpui-kit").Color} */ (pillBg))
+              .when(dimmedPill, s => s.opacity(pillOp))))
           // The mask stays at full opacity so a dimmed pill edge never bleeds
           // through the text; the text child dims with its pill instead.
-          .child(div().text_size(6.5).line_height(1).whitespace_nowrap()
+          .child(div().relative().text_size(6.5).line_height(1).whitespace_nowrap()
             .font_semibold()
             .text_color(/** @type {import("gpui-kit").Color} */ (cornerSpec.cornerColor || cornerSpec.color))
-            .when(!hot && pillOp < 0.999 && !hovered && !selected, el => el.opacity(pillOp))
+            .when(dimmedPill, el => el.opacity(pillOp))
             .child(cornerSpec.corner)));
       }
     }

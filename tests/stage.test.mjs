@@ -5243,14 +5243,8 @@ test("regression: completed held/waitDone flights never blink off before their f
         assert.ok(completed.liveSeats.has("anthropic"));
         assert.equal(completed.hasLive, true);
         o.advance(f, now);
-        assert.equal(f.state, style === "stream" ? "gone" : "fly", "completion changes state in the same frame");
-        if (style !== "stream") {
-          assert.equal(f.phase, "back");
-          now += 66;
-          assert.equal(o.stageRenderState().hasLive, true, "the return frame stays ON, with no OFF -> ON bounce");
-        } else {
-          assert.equal(o.ticks.size, 0, "stream has no invisible return or delayed text tick");
-        }
+        assert.equal(f.state, "gone", `${style} retires completed ${state} flight without invisible return`);
+        assert.equal(o.ticks.size, 0, `${style} has no invisible return or delayed text tick`);
       }
     }
   } finally { Date.now = realNow; }
@@ -14249,4 +14243,91 @@ test("agent-menu-popover follows stage agent geometry and survives edge rowIndex
   assert.notEqual(find(o.render(m.cx), "agent-menu-popover"), null, "agent-menu-popover renders with zero agents");
   o.agentMenu = null;
   o.close();
+});
+
+test("PR1 unfocused heartbeat, stale >120s route cap, profile seq race, Herdr Host apiKey preservation, and tabs-routing bounds", async () => {
+  // 1) Unfocused visible window does NOT 1Hz ping-pong notifyAll() across heartbeats
+  let winActive = false;
+  let notifyAllCalls = 0;
+  const m = await loadMod({
+    window: () => ({ platform: "macos", visible: true, active: winActive }),
+    layout: () => ({ id: "root", children: [{ id: "panel", hidden: false, content: { mod: "routing" } }] }),
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, stageStyle: "stream" });
+  const origNotifyAll = o.notifyAll.bind(o);
+  o.notifyAll = (cx2) => { notifyAllCalls++; return origNotifyAll(cx2); };
+  o.routes.set(1, { id: 1, agent: "codex", done: false, updatedAt: Date.now(), tries: [{ id: "openai", done: false }] });
+  o._lastPanelVisible = true;
+  o.lastSecTick = Date.now();
+  o.stopFrameTimer();
+  o.onIdleHeartbeat(m.cx);
+  const afterBeat1 = notifyAllCalls;
+  assert.equal(o._stageDirtyOnFocus, true, "unfocused animating beat sets _stageDirtyOnFocus");
+  assert.equal(o._stageDirtyOnShow, false, "unfocused animating beat must not set _stageDirtyOnShow");
+  o.onIdleHeartbeat(m.cx);
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(notifyAllCalls, afterBeat1, "consecutive unfocused heartbeats do not ping-pong notifyAll()");
+  winActive = true;
+  o.onIdleHeartbeat(m.cx);
+  assert.equal(notifyAllCalls, afterBeat1 + 1, "regaining focus flushes _stageDirtyOnFocus once");
+  assert.equal(o._stageDirtyOnFocus, false);
+
+  // 2) >120s unfinished route stops driving StageAnimView flow redraws
+  let animNotifies = 0;
+  o.notifyStageAnim = () => { animNotifies++; return true; };
+  o._stageEntity = { __ent: true };
+  o._stageAnimEntity = { __ent: true };
+  o.routes.set(1, { id: 1, agent: "codex", done: false, updatedAt: Date.now() - 180_000, tries: [{ id: "openai", done: false }] });
+  o.lastSecTick = Date.now();
+  o._stepFrame(m.cx);
+  assert.equal(animNotifies, 0, "stale >120s unfinished route does not trigger animation frame");
+
+  // 3) fetchProfiles overlapping sequence guard prevents stale overwrite or early loading clear
+  const pfResolvers = [];
+  o.runMagpieCli = () => new Promise((res) => pfResolvers.push(res));
+  const pf1 = o.fetchProfiles(m.cx);
+  const pf2 = o.fetchProfiles(m.cx);
+  pfResolvers[0]({ code: 0, stdout: "* old\n" });
+  await pf1;
+  assert.equal(o.profileMenuLoading, true, "stale fetchProfiles completion keeps loading true");
+  pfResolvers[1]({ code: 0, stdout: "* fresh\n" });
+  await pf2;
+  assert.equal(o.profileMenuLoading, false);
+  assert.deepEqual(o.profiles.map((p) => p.name), ["fresh"]);
+
+  // 4) submitAddGateway in Herdr Host mode preserves existing local custom-port url gateway apiKey
+  o.gateways = [
+    { id: "local", kind: "local", name: "", remote: null, baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: false },
+    { id: "url-4525", kind: "url", name: "Custom", remote: null, baseUrl: "http://127.0.0.1:4525", explicitBaseUrl: true, apiKey: "keep-me" },
+  ];
+  o.addGatewayMode = "remote";
+  o._gwHostInput = { value: () => "localhost" };
+  o._gwRemotePortInput = { value: () => "4525" };
+  o._gwNameInput = { value: () => "Updated" };
+  o.saveGatewaysConfig = async () => true;
+  await o.submitAddGateway(m.cx);
+  assert.equal(o.gateways[1].apiKey, "keep-me", "Herdr Host tab submit never wipes existing url gateway apiKey");
+  o.close();
+
+  // 5) tabs-routing skips null writes for default-closed spaces, prunes closed spaces, and cancels timers on close()
+  const tabStore = storage();
+  tabStore.setItem("panels", JSON.stringify({ closedSpace: "files", s1: "routing" }));
+  let tabSpaces = [
+    { id: "s1", active: true, tabs: [{ id: "t1", name: "1", active: true }] },
+    { id: "s2", active: false, tabs: [{ id: "t2", name: "2", active: true }] },
+  ];
+  const tm = await loadTabsMod({
+    spaces: () => tabSpaces,
+    store: tabStore,
+  });
+  const tv = new tm.Tabs();
+  tv.init({}, tm.cx);
+  tv.savePanel("s2", null, ["s1", "s2"]);
+  assert.equal(JSON.parse(tabStore.getItem("panels")).s2, undefined, "default-closed space never persists null");
+  tv.savePanel("s1", "changes", ["s1", "s2"]);
+  assert.deepEqual(JSON.parse(tabStore.getItem("panels")), { s1: "changes" }, "closed spaces pruned on save");
+  tv.showPanel("routing", tm.cx);
+  assert.notEqual(tv._pendingPanelTimer, null);
+  tv.close();
+  assert.equal(tv._pendingPanelTimer, null, "close() cancels pending panel timer");
 });

@@ -643,8 +643,22 @@ export const popoverMethods = {
             .on_mouse_down("left", (_e, cx2) => cx2.stop_propagation())
             .on_click((_, cx2) => {
               cx2.stop_propagation();
+              const created = !this._agentSearchInput;
               this.ensureAgentSearchInput?.();
-              try { this._agentSearchInput?.focus?.(); } catch (_) {}
+              if (created) {
+                try { cx2?.notify?.(); } catch (_) {}
+                if (typeof cx2?.timer?.after === "function") {
+                  const focusInput = () => {
+                    if (this._closed || !this.agentMenu) return;
+                    try { this._agentSearchInput?.focus?.(); } catch (_) {}
+                  };
+                  try { cx2.timer.after(0, focusInput, { owner: this }); } catch (_) {
+                    try { cx2.timer.after(0, focusInput); } catch (_) {}
+                  }
+                }
+              } else {
+                try { this._agentSearchInput?.focus?.(); } catch (_) {}
+              }
             })
             .on_key_down((e, cx2) => {
               if (keyNameOf(e) === "escape") {
@@ -1100,7 +1114,7 @@ export const popoverMethods = {
     }
     if (showProfileMenu) {
       const panelW = this.viewportWidth?.() || (g.W + 34);
-      const popW = Math.min(280, Math.max(200, panelW - 20));
+      const popW = Math.min(280, Math.max(1, panelW - 20));
       const profPos = clampPopoverLayout(panelH, 34 + dy, 220, 34 + dy);
       const list = Array.isArray(this.profiles) ? this.profiles : [];
       const busyProf = String(this.profileMenuBusy || "");
@@ -1153,11 +1167,11 @@ export const popoverMethods = {
     }
     if (showUsagePopover) {
       const panelW = this.viewportWidth?.() || (g.W + 34);
-      const popW = Math.min(344, Math.max(220, panelW - 20));
+      const popW = Math.min(344, Math.max(1, panelW - 20));
       const period = this.usagePeriod || "today";
       const cachedU = this.usageByPeriod?.[period];
       const u = (period === "today" && cachedU?.dayKey && cachedU.dayKey !== usageDayKey()) ? null : cachedU;
-      const detail = this.usageDetailByPeriod?.[period] || null;
+      const detail = u ? (this.usageDetailByPeriod?.[period] || null) : null;
       const tab = this.usagePopoverTab === "agents" || this.usagePopoverTab === "accounts" ? this.usagePopoverTab : "models";
       const rows = detail ? (detail[tab] || []) : [];
       const rowMetricKey = rows.length > 0 && rows.every((r) => (r.cost || 0) > 0)
@@ -1166,7 +1180,7 @@ export const popoverMethods = {
       const maxRowMetric = rows.reduce((m, r) => Math.max(m, r[rowMetricKey] || 0), 0);
       const series = Array.isArray(detail?.series) ? detail.series.slice(-24) : [];
       const maxSer = series.reduce((m, s) => Math.max(m, s.tokens || s.calls || 0), 0);
-      const maxH = panelH > 0 ? Math.max(120, panelH - 80) : 340;
+      const maxH = panelH > 0 ? Math.max(48, Math.min(340, panelH - 34 - (34 + dy) - 8)) : 340;
       const barW = Math.max(3, Math.floor((popW - 44) / Math.max(1, series.length)) - 2);
       const title = USAGE_PERIOD_DISPLAY[period]?.title || "Usage";
       const tabTitle = tab === "models" ? "Top Models" : tab === "agents" ? "Top Agents" : "Top Accounts";

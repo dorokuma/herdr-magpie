@@ -1604,3 +1604,51 @@ test("P0/P1 quota: aside window exclusion, POST /quotas/refresh {object:list}+?k
   assert.ok(burn && burn.pctPerHr > 0, "seeded RFC3339 history feeds burnRateOf directly");
   o.close();
 });
+
+test("PR1 rollback guard: fetchQuotas and pollQuota clamp negative elapsed wait on wall-clock step-back", async () => {
+  const realNow = Date.now;
+  let clock = 500_000;
+  Date.now = () => clock;
+  const sleeps = [];
+  const m = await loadMod({
+    exec: async () => {
+      clock -= 400_000; // jump backwards 400s while fetch is in flight
+      return { code: 0, stdout: `${JSON.stringify({ data: [] })}\n__HM_HTTP_STATUS__:200` };
+    },
+  });
+  try {
+    const oQ = m.make({ loaded: true, offline: "", configReady: true, baseUrl: "http://127.0.0.1:3425" });
+    const origSleep = m.cx.sleep;
+    m.cx.sleep = async (ms) => { sleeps.push(ms); clock += ms; };
+    await oQ.fetchQuotas(m.cx, { refresh: true });
+    assert.equal(sleeps.length, 0, "clock rollback skips 800 - held sleep instead of hanging quotaBusy");
+    assert.equal(oQ.quotaBusy, false);
+
+    // pollQuota resume clamp when clock jumps back during shortened sleep
+    const waits = [];
+    let rounds = 0;
+    oQ._quotaPolling = true;
+    oQ.wantsQuotaPolling = () => true;
+    oQ.isPanelVisible = () => true;
+    oQ.maybeFetchTodayUsage = () => null;
+    oQ.fetchQuotas = async () => {
+      rounds++;
+      if (rounds >= 2) oQ._closed = true;
+    };
+    oQ.sleepWithWaiters = async (_cx, ms) => {
+      waits.push(ms);
+      if (waits.length === 1) {
+        oQ._quotaSleepShortened = true;
+        clock -= 300_000; // jump backwards 5 min while sleeping
+      }
+    };
+    await oQ.pollQuota(m.cx, { epoch: oQ.quotaPollEpoch });
+    assert.equal(rounds, 2, "clamped 0ms retry after clock rollback immediately runs next fetch");
+    assert.equal(waits.length, 1, "does not re-sleep with extended wait after clock rollback");
+    assert.ok(waits.every((w) => w <= 60_000), `pollQuota wait must stay <= 60000ms, got ${JSON.stringify(waits)}`);
+    m.cx.sleep = origSleep;
+    oQ.close();
+  } finally {
+    Date.now = realNow;
+  }
+});

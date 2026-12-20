@@ -835,9 +835,9 @@ export const requestMethods = {
       : 5 + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
         + kindChipW
         + (showSrcBar && kindChipLabel ? 3 : 0);
-    const line2AvailW = Math.max(76, Math.max(100, rowInnerW - plW) - srcTagW);
+    const line2AvailW = Math.max(0, (rowInnerW - plW) - srcTagW);
     const statW = typeof this.timeTextW === "function" ? this.timeTextW(base.statDone) : this.estTextW(base.statDone, 10, false);
-    const remShown = (!masked && base.shown) ? (line2AvailW - statW - 8) : 0;
+    const remShown = (!masked && base.shown) ? (line2AvailW - statW - 14) : 0;
     const shownDoneTxt = remShown >= 28 ? this.fitText(base.shown, 10, Math.min(120, remShown), false) : "";
     const rowSrcTip = masked
       ? `${base.src.isSession ? "Session" : "Conversation"} (${srcFilteredRow ? "click to clear filter" : "click to filter"})`
@@ -949,7 +949,7 @@ export const requestMethods = {
 
       plW = g.W < 270 ? 15 : 17;
       const kindMaxW = g.W < 270 ? 64 : 80;
-      const line2W = Math.max(100, rowInnerW - plW);
+      const line2W = Math.max(0, rowInnerW - plW);
       srcFilteredRow = Boolean(src.rawId && this.selectedSource === src.rawId);
       showSrcBar = showRowSourceBar && Boolean(src.rawId);
       // Same per-combination badge-row width as doneRowModel (5px outer gap,
@@ -964,7 +964,7 @@ export const requestMethods = {
         : LIVE_ROW_GAP + (showSrcBar ? (srcFilteredRow ? 8 : 7) : 0)
           + kindChipW
           + (showSrcBar && kindChipLabel ? 3 : 0);
-      const line2AvailW = Math.max(76, line2W - srcTagW);
+      const line2AvailW = Math.max(0, line2W - srcTagW);
       const statW = typeof this.timeTextW === "function" ? this.timeTextW(stat) : this.estTextW(stat, 10, false);
       // Beside the elapsed stat the badge costs its own chrome (px 4 + 1px border,
       // both sides = 10) plus the two row gaps and the minimum spacer.

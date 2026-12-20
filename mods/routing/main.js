@@ -307,7 +307,9 @@ export default class Routing extends View {
     this._quotaBusySeq = 0;
     this._quotaInFlightIsRefresh = false;
     this._quotaActionBusy = "";
-    this._cliActionSeq = 0;
+    this._quotaActionSeq = 0;
+    this._profileActionSeq = 0;
+    this._profilesFetchSeq = 0;
     this._quotaRefreshUnsupported = false;
     this._quotaHistoryUnsupported = false;
     this._quotaHistoryInFlight = null;
@@ -512,6 +514,7 @@ export default class Routing extends View {
     /** @type {number} last wall-clock poll activity (0 before the first poll round) */
     this._lastPollActivityAt = 0;
     this._stageDirtyOnShow = false;
+    this._stageDirtyOnFocus = false;
     /** @type {boolean} a released RequestsView child still needs a parent repaint */
     this._requestsInlinePending = false;
     /** @type {boolean} a released StageView child still needs a parent repaint */
@@ -770,11 +773,17 @@ export default class Routing extends View {
   close() {
     const hasStagedAuth = (this._curlAuthPending || 0) > 0
       || Boolean(this._curlAuthWrittenByFile && [...this._curlAuthWrittenByFile.values()].some(Boolean));
-    if (hasStagedAuth) {
-      try { void this.clearCurlAuthFile?.({ allowClosed: true, includeLegacy: true }); } catch (_) {}
-    }
+    const hasKeyedGateway = Boolean((this.gateways || []).some((g) => g?.kind === "url" && String(g?.apiKey || "").trim()));
+    const wipePromise = (hasStagedAuth || hasKeyedGateway)
+      ? (() => {
+          try { return this.clearCurlAuthFile?.({ allowClosed: true, includeLegacy: true }) || null; } catch (_) { return null; }
+        })()
+      : null;
     this._closed = true;
-    this._cliActionSeq = (this._cliActionSeq || 0) + 1;
+    this._quotaActionSeq = (this._quotaActionSeq || 0) + 1;
+    this._profileActionSeq = (this._profileActionSeq || 0) + 1;
+    this._profilesFetchSeq = (this._profilesFetchSeq || 0) + 1;
+    this._hcMachinesSeq = (this._hcMachinesSeq || 0) + 1;
     this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
     this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
     this.quotaInFlight = null;
@@ -848,6 +857,7 @@ export default class Routing extends View {
     // A closed panel has no parent left to retry the inline fallbacks against.
     this._stageInlinePending = false;
     this._requestsInlinePending = false;
+    if (wipePromise && typeof wipePromise.then === "function") return wipePromise;
   }
 
   viewportWidth() {
@@ -1209,9 +1219,20 @@ export default class Routing extends View {
     for (const [k, t0] of this.shakes) if (now < t0 || now - t0 > 450) { this.shakes.delete(k); changed = true; }
     for (const [k, t0] of this.ticks) if (now < t0 || now - t0 > 400) { this.ticks.delete(k); changed = true; }
     let inFlightAny = false;
-    for (const r of this.routes.values()) { if (!r.done) { inFlightAny = true; break; } }
+    let inFlightFresh = false;
+    for (const r of this.routes.values()) {
+      if (!r.done) {
+        inFlightAny = true;
+        if (!inFlightFresh) {
+          const parsedTime = typeof r.time === "string" && r.time ? Date.parse(r.time) : 0;
+          const refAt = Number(r.updatedAt || r.t0 || 0) || (Number.isFinite(parsedTime) ? parsedTime : 0);
+          if (!(refAt > 0 && now >= refAt && now - refAt >= FRAME_LOOP_MAX_MS)) inFlightFresh = true;
+        }
+        if (inFlightFresh) break;
+      }
+    }
     const stageMounted = !this.offline;
-    const needsFlow = inFlightAny && this.stageStyle !== "minimal";
+    const needsFlow = inFlightFresh && this.stageStyle !== "minimal";
     let needsFly = false;
     if (this.stageStyle !== "minimal") {
       for (const f of this.flights.values()) { if (f.state === "fly") { needsFly = true; break; } }
@@ -1238,7 +1259,7 @@ export default class Routing extends View {
     if (animating && (!(forceNotify || changed || secTick) || childOnly)) {
       if (!this.isWindowActive()) {
         this.stopFrameTimer();
-        this._stageDirtyOnShow = true;
+        this._stageDirtyOnFocus = true;
       } else {
         this._lastAnimDrawAt = now;
         let rootRepainted = false;
@@ -1310,7 +1331,8 @@ export default class Routing extends View {
       const { winVisible, panelVisible } = this.readVisibility(true);
       this._lastHiddenProbeAt = panelVisible ? 0 : now;
       this.syncVisibility(winVisible, panelVisible);
-      needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow);
+      const winActive = this.isWindowActive();
+      needShowFlush = panelVisible && (prevVisible === false || this._stageDirtyOnShow || (this._stageDirtyOnFocus && winActive));
       // Poll liveness watchdog: a hung trace loop (or one that exited without
       // a live loop behind it) must not freeze both the stage and the requests
       // list. The time check keeps this off for demos / before boot / on pause.
@@ -1352,9 +1374,15 @@ export default class Routing extends View {
       // a failed or throwing flush keeps it set for the next heartbeat to retry.
       if (panelVisible && !this._frameTimerActive) {
         const ok = this._stepFrame(cx2, { forceNotify: needShowFlush });
-        if (needShowFlush && ok) this._stageDirtyOnShow = false;
+        if (needShowFlush && ok) {
+          this._stageDirtyOnShow = false;
+          if (winActive) this._stageDirtyOnFocus = false;
+        }
       } else if (needShowFlush) {
-        if (this.notifyAll(cx2)) this._stageDirtyOnShow = false;
+        if (this.notifyAll(cx2)) {
+          this._stageDirtyOnShow = false;
+          if (winActive) this._stageDirtyOnFocus = false;
+        }
       }
       if (panelVisible && this.needsFrameLoop()) {
         this.ensureFrameTimer(cx2);
@@ -1380,7 +1408,7 @@ export default class Routing extends View {
       this.syncVisibility(winVisible, panelVisible);
       if (!panelVisible || !this.isWindowActive()) {
         this.stopFrameTimer();
-        if (panelVisible) this._stageDirtyOnShow = true;
+        if (panelVisible) this._stageDirtyOnFocus = true;
         return;
       }
       this._lastFrameTickAt = Date.now();
@@ -2107,7 +2135,18 @@ export default class Routing extends View {
       this.usagePopoverOpen = next;
       if (next) {
         try { this._menuFocus?.focus?.(); } catch (_) {}
-        if (!this.usageDetailByPeriod?.[this.usagePeriod]) {
+        if (typeof cx2?.timer?.after === "function") {
+          const focusUsage = () => {
+            if (this._closed || !this.usagePopoverOpen) return;
+            try { this._menuFocus?.focus?.(); } catch (_) {}
+          };
+          try { cx2.timer.after(0, focusUsage, { owner: this }); } catch (_) {
+            try { cx2.timer.after(0, focusUsage); } catch (_) {}
+          }
+        }
+        const curU = this.usageByPeriod?.[this.usagePeriod];
+        const staleDay = this.usagePeriod === "today" && Boolean(curU?.dayKey && curU.dayKey !== usageDayKey());
+        if (!curU || staleDay || !this.usageDetailByPeriod?.[this.usagePeriod]) {
           const p = this.fetchUsage?.(this.rootCx(cx2), this.usagePeriod, { force: true });
           if (p && typeof p.catch === "function") p.catch(() => {});
         }

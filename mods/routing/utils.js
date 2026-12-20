@@ -680,6 +680,9 @@ function normalizeGatewayArrayEntry(item, seenIds, allocId) {
     if (hv.host.toLowerCase() === "localhost") {
       if (explicitBaseUrl && !isDefaultLocalLoopback(baseUrl)) {
         const uv = parseDirectGatewayUrl(baseUrl);
+        if (kv.key && !uv.isLoopback && uv.scheme !== "https") {
+          return { skip: true, invalid: true, gw: null };
+        }
         const id = isSafeGatewayId(item.id) && !seenIds.has(item.id) ? item.id : allocId("url", `${uv.host}-${uv.port || uv.scheme}`);
         seenIds.add(id);
         return { skip: false, invalid: false, gw: { id, kind: "url", name: customName, remote: null, baseUrl: uv.baseUrl, explicitBaseUrl: true, ...(kv.key ? { apiKey: kv.key } : {}) } };

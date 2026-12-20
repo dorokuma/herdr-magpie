@@ -4382,3 +4382,207 @@ test("trace 403 snapshot-only route-events, Base-36 IDs, HH:MM:SS, per-gw .gw-au
   oLocal.close();
   o.close();
 });
+
+test("PR1 security & state hardening: fetchConcurrency cross-gw race, split CLI seqs, .gw-auth lifecycle, localhost http key bypass, remote FQDN mask", async () => {
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  const calls = [];
+  let releaseFirst = null;
+  let holdFirst = true;
+  const m = await loadMod({
+    exec: async (cmd, args = []) => {
+      calls.push({ cmd, args });
+      if (cmd === "curl") {
+        const url = String(args.at(-1) || "");
+        if (url.includes("/v1/magpie/concurrency") && holdFirst) {
+          holdFirst = false;
+          await new Promise((r) => { releaseFirst = r; });
+        }
+        if (url.includes("/v1/magpie/concurrency")) {
+          return { code: 0, stdout: `${JSON.stringify({ active: 1, waiting: 0, tools: 0 })}\n__HM_HTTP_STATUS__:200` };
+        }
+      }
+      return { code: 0, stdout: "ok\n" };
+    },
+  });
+
+  // 1) fetchConcurrency({ force: true }) switching gateways during await never leaks new Bearer key to old URL
+  const o = m.make({
+    loaded: true, offline: "", configReady: true, activeGatewayId: "gw-a",
+    baseUrl: "http://10.0.0.5:3425", explicitBaseUrl: true, gatewayApiKey: "",
+    gateways: [
+      { id: "gw-a", kind: "url", name: "A", baseUrl: "http://10.0.0.5:3425", explicitBaseUrl: true },
+      { id: "gw-b", kind: "url", name: "B", baseUrl: "https://gw-b.example", explicitBaseUrl: true, apiKey: "secret-gw-b-key" },
+    ],
+  });
+  const p1 = o.fetchConcurrency(m.cx, { force: true });
+  await new Promise((r) => setTimeout(r, 5));
+  const p2 = o.fetchConcurrency(m.cx, { force: true });
+  o.activateGatewayTarget(o.gateways[1], m.cx);
+  releaseFirst?.();
+  await Promise.all([p1, p2]);
+  const leaked = calls.find((c) => c.cmd === "curl" && c.args.some((a) => String(a).includes("10.0.0.5")) && c.args.includes("-K"));
+  assert.equal(leaked, undefined, "new gateway Bearer key must never be sent to old gateway URL");
+  assert.equal(o._concurrency, null, "old gateway concurrency response must not poison new gateway");
+
+  // 2) .gw-auth path collision prevention + prevGwId wipe on switch + close() returns wipe Promise
+  const pColon = o._curlAuthFilePath("prod:1");
+  const pUnder = o._curlAuthFilePath("prod_1");
+  assert.notEqual(pColon, pUnder, "prod:1 and prod_1 must map to distinct auth files");
+  const pLongA = o._curlAuthFilePath(`${"a".repeat(70)}1`);
+  const pLongB = o._curlAuthFilePath(`${"a".repeat(70)}2`);
+  assert.notEqual(pLongA, pLongB, ">64-char gateway IDs with same prefix must not collide");
+
+  await o.prepareCurlAuthArgs("secret-gw-b-key", "gw-b");
+  const gwBFile = o._curlAuthFilePath("gw-b");
+  assert.ok(fsMod.readFileSync(gwBFile, "utf8").includes("secret-gw-b-key"));
+  o.activateGatewayTarget(o.gateways[0], m.cx);
+  await o._curlAuthChain;
+  assert.equal(fsMod.readFileSync(gwBFile, "utf8"), "", "switching away from keyed gateway wipes previous auth file");
+
+  o.activateGatewayTarget(o.gateways[1], m.cx);
+  await o.prepareCurlAuthArgs("secret-gw-b-key", "gw-b");
+  const closeRes = o.close();
+  assert.equal(typeof closeRes?.then, "function", "close() returns wipe Promise when keyed gateway exists");
+  await closeRes;
+  assert.equal(fsMod.readFileSync(gwBFile, "utf8"), "", "close() wipes keyed gateway auth file");
+
+  // 3) Split _quotaActionSeq / _profileActionSeq avoids permanent lock deadlock
+  const oLock = m.make({ loaded: true, offline: "", configReady: true, baseUrl: "http://127.0.0.1:3425" });
+  const resolvers = [];
+  oLock.runMagpieCli = () => new Promise((res) => resolvers.push(res));
+  oLock.fetchQuotas = async () => {};
+  oLock.refreshAll = async () => {};
+  const wbP = oLock.runWorkbuddyCheckin(m.cx);
+  const pfP = oLock.applyProfile("work", m.cx);
+  assert.equal(oLock._quotaActionBusy, "checkin");
+  assert.equal(oLock.profileMenuBusy, "work");
+  resolvers[0]({ code: 0, stdout: "ok" });
+  await wbP;
+  assert.equal(oLock._quotaActionBusy, "", "quota action unlocks even while applyProfile started afterwards");
+  resolvers[1]({ code: 0, stdout: "ok" });
+  await pfP;
+  assert.equal(oLock.profileMenuBusy, "", "applyProfile unlocks cleanly");
+  oLock.close();
+
+  // 4) normalizeGatewaysConfig blocks cleartext non-loopback http:// apiKey via remote:"localhost"
+  const cfgPath = pathMod.join(m.env.home, "mods/routing/config.json");
+  fsMod.mkdirSync(pathMod.dirname(cfgPath), { recursive: true });
+  fsMod.writeFileSync(cfgPath, JSON.stringify({
+    gateways: [
+      { kind: "remote", remote: "localhost", baseUrl: "http://10.0.0.5:3425", explicitBaseUrl: true, apiKey: "leak-key" },
+    ],
+  }));
+  const oCfg = m.make({});
+  await oCfg.initTarget(m.cx);
+  assert.equal((oCfg.gateways || []).filter((g) => g.kind === "url").length, 0, "cleartext non-loopback http with apiKey rejected");
+  oCfg.close();
+
+  // 5) cliControlState().reason masks dotted remote FQDN in Masked mode
+  const oMask = m.make({ loaded: true, offline: "", configReady: true, masked: true, remote: "dev.internal.corp.example", baseUrl: "http://127.0.0.1:4525", explicitBaseUrl: true });
+  assert.equal(oMask.cliControlState().reason, "CLI controls target Remote Host http://127.0.0.1:3425 only");
+  assert.doesNotMatch(String(find(oMask.render(m.cx), "open-magpie")?.__node?.args?.tooltip || ""), /dev\.internal\.corp\.example/);
+  oMask.agents = [{ id: "codex", color: "#5e95d7" }];
+  oMask.hoveredAgent = "codex";
+  assert.doesNotMatch(texts(find(oMask.render(m.cx), "agent-hover-card")).join(" "), /dev\.internal\.corp\.example/);
+  oMask.close();
+});
+
+test("PR1 UI/popover hardening: stale-cache model search, narrow/short clamping, midnight usage rollover, trace 403 latch, acct-plan notch fill", async () => {
+  const m = await loadMod({
+    exec: async (_cmd, args = []) => {
+      if (args.includes("models")) return { code: 0, stdout: "" };
+      return { code: 0, stdout: "" };
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", configReady: true, masked: false, baseUrl: "http://127.0.0.1:3425", size: { width: 166, height: 140 } });
+  o._rawPanelWidth = 200;
+  o._rawPanelHeight = 140;
+
+  // 1) Stale-cache openAgentMenu (>15s old) with >6 models initializes _agentSearchInput before first paint
+  o.agents = [{ id: "codex", color: "#5e95d7" }];
+  const manyModels = Array.from({ length: 8 }, (_, i) => ({ id: `m-${i}`, label: `Model ${i}` }));
+  o._agentMenuCache.set(`${o.targetEpoch}:codex`, { fetchedAt: Date.now() - 60_000, currentModel: "m-0", currentEffort: "", models: manyModels, efforts: [] });
+  o.fetchAgentMenuData = async () => { throw new Error("offline cli"); };
+  assert.equal(o._agentSearchInput, null);
+  o.openAgentMenu("codex", 0, m.cx);
+  assert.notEqual(o._agentSearchInput, null, "stale cache >6 models creates _agentSearchInput before first render");
+  // Clicking search box when _agentSearchInput was cleared creates it and notifies
+  o._agentSearchInput = null;
+  let notified = 0;
+  const searchBox = find(o.render(m.cx), "agent-model-search");
+  searchBox.__node.args.on_click({ stop_propagation() {} }, { ...m.cx, notify: () => { notified++; } });
+  assert.notEqual(o._agentSearchInput, null);
+  assert.ok(notified >= 1, "creating _agentSearchInput on click notifies immediately");
+  o.closeMenus(m.cx);
+
+  // 2) #profile-menu-popover & #usage-popover clamp inside 200x140 viewport
+  o.profileMenuOpen = true;
+  const profEl = find(o.render(m.cx), "profile-menu-popover");
+  assert.ok(profEl.__node.args.w <= 180, `profile popover width (${profEl.__node.args.w}) fits 200px pane`);
+  o.profileMenuOpen = false;
+  o.usagePopoverOpen = true;
+  const usageEl = find(o.render(m.cx), "usage-popover");
+  assert.ok(usageEl.__node.args.w <= 180, `usage popover width (${usageEl.__node.args.w}) fits 200px pane`);
+  assert.ok(usageEl.__node.args.max_h <= 64, `usage popover maxH (${usageEl.__node.args.max_h}) clears top header in 140px pane`);
+
+  // 3) #usage-popover midnight rollover clears stale detail and re-fetches on click
+  let usageFetches = 0;
+  o.fetchUsage = async () => { usageFetches++; };
+  o.usagePeriod = "today";
+  o.usageByPeriod = { today: { dayKey: "2000-01-01", calls: 5, totalTokens: 100, input: 50, output: 50, cacheRead: 0, cacheWrite: 0, cost: 0.1 } };
+  o.usageDetailByPeriod = { today: { models: [{ name: "stale", calls: 5 }], agents: [], accounts: [], series: [] } };
+  o.usagePopoverOpen = true;
+  const staleTree = o.render(m.cx);
+  assert.match(texts(find(staleTree, "usage-popover")).join(" "), /Loading usage breakdown/);
+  o.usagePopoverOpen = false;
+  find(o.render(m.cx), "footer-usage-tokens").__node.args.on_click({ stop_propagation() {} }, m.cx);
+  assert.equal(usageFetches, 1, "midnight-stale today usage re-fetches on toggleUsage click");
+
+  // 4) bare:true #acct-plan-* notch anchors via right() and renders lower pill-fill strip
+  const mBare = await loadMod({
+    props: () => ({ bare: true }),
+    theme: {
+      background: "#14161a", surface: "#181b20", popover: "#181b20", canvas: "#0c0e12",
+      raised: "#1e2229", selected: "#29303d", hover: "#242933", border: "#2a2f3a",
+      foreground: "#eceef2", muted: "#9ca3b3", dim: "#6b7280", accent: "#5e95d7", blocked: "#d4b06a",
+    },
+  });
+  const oBare = mBare.make({ loaded: true, offline: "", configReady: true, masked: false, size: { width: 336, height: 400 } });
+  oBare.accounts = [{ key: "chatgpt", name: "ChatGPT", provider: "openai", plan: "pro", model: "gpt-6.2-sol" }];
+  const barePip = find(oBare.render(mBare.cx), "acct-plan-chatgpt");
+  assert.ok(barePip.__node.args.right >= 8, "notch anchors with right() inset");
+  assert.equal(barePip.__node.kids.length, 2, "bare pill with distinct stagePillBg renders lower fill strip under text");
+  oBare.close();
+
+  // 5) poll() transient 403 does not eagerly latch traceRestricted before fallback succeeds; retryGateway resets it
+  let fallbackOk = false;
+  const o403 = m.make({ loaded: true, offline: "", configReady: true, baseUrl: "http://127.0.0.1:3425" });
+  o403._pollRouteEventsFallback = async () => { if (fallbackOk) o403.traceRestricted = true; };
+  o403.exec = async () => ({ code: 0, stdout: "\n__HM_HTTP_STATUS__:403" });
+  o403._livePolling = true;
+  o403.traceRestricted = false;
+  const m403 = await loadMod({
+    exec: async (cmd, args = []) => {
+      if (cmd === "curl" && String(args.at(-1) || "").includes("/v1/magpie/trace")) {
+        return { code: 0, stdout: "forbidden\n__HM_HTTP_STATUS__:403" };
+      }
+      if (cmd === "curl" && String(args.at(-1) || "").includes("/route-events/snapshot")) {
+        return { code: 0, stdout: `${JSON.stringify({ routes: [] })}\n__HM_HTTP_STATUS__:500` };
+      }
+      return { code: 0, stdout: "" };
+    },
+  });
+  const oPoll = m403.make({ loaded: true, offline: "", configReady: true, baseUrl: "http://127.0.0.1:3425", explicitBaseUrl: true });
+  oPoll._livePolling = true;
+  oPoll.sleepWithWaiters = async () => { oPoll._closed = true; };
+  await oPoll.poll(m403.cx, { epoch: oPoll.pollEpoch });
+  assert.equal(oPoll.traceRestricted, false, "failed 403 fallback must not eagerly latch traceRestricted");
+  oPoll._closed = false;
+  oPoll.traceRestricted = true;
+  await oPoll.retryGateway(m403.cx);
+  assert.equal(oPoll.traceRestricted, false, "retryGateway resets traceRestricted");
+  oPoll.close();
+  o403.close();
+  o.close();
+});

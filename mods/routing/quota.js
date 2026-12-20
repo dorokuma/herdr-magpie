@@ -1192,9 +1192,9 @@ export const quotaMethods = {
       if (silent) return;
       try {
         const held = Date.now() - t0;
-        if (!this._closed && myBusySeq === this._quotaBusySeq && held < 800 && cx?.sleep && this.isPanelVisible()) {
+        if (!this._closed && myBusySeq === this._quotaBusySeq && held >= 0 && held < 800 && cx?.sleep && this.isPanelVisible()) {
           try {
-            await cx.sleep(800 - held);
+            await cx.sleep(Math.min(800, 800 - held));
           } catch (e) {
             if (!this._closed) throw e;
           }
@@ -1566,7 +1566,8 @@ export const quotaMethods = {
           if (this.targetEpoch !== fetchEpoch) break;
           if (!this.wantsQuotaPolling()) break;
           if (this._quotaSleepShortened && this.isPanelVisible()) {
-            nextWait = Math.max(0, sleepBase + QUOTA_POLL_MS - Date.now());
+            const nowW = Date.now();
+            nextWait = nowW < sleepBase ? 0 : Math.min(QUOTA_POLL_MS, Math.max(0, sleepBase + QUOTA_POLL_MS - nowW));
             isBg = false;
             continue;
           }
