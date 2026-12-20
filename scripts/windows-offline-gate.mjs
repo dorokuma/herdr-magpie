@@ -277,6 +277,45 @@ try {
     assert.ok(!fs.existsSync(path.join(guardHome, "mods/tabs-routing")), `nothing unpacked into HERDR_APP_HOME for ${label}`);
   }
   console.log("PASS: install.ps1 and updateScriptWindows reject traversal and symlink archives before touching HERDR_APP_HOME");
+
+  // 4. install.ps1 & updateScriptWindows upgrade merge preserves Loupe injections, null option values, and single-element link_handlers.
+  const mergeHome = tmpdir("Windows merge home");
+  extraDirs.push(mergeHome);
+  fs.mkdirSync(path.join(mergeHome, "layouts"), { recursive: true });
+  const releaseLayout = JSON.parse(fs.readFileSync(path.join(ROOT, "layouts/Magpie.json"), "utf8"));
+  const injectedLayout = JSON.parse(JSON.stringify(releaseLayout));
+  injectedLayout.link_handlers = ["loupe"];
+  injectedLayout.options = { ...(injectedLayout.options || {}), custom_null: null };
+  const findById = (v, id) => {
+    if (Array.isArray(v)) { for (const x of v) { const h = findById(x, id); if (h) return h; } return null; }
+    if (!v || typeof v !== "object") return null;
+    if (v.id === id) return v;
+    for (const val of Object.values(v)) { const h = findById(val, id); if (h) return h; }
+    return null;
+  };
+  const sheet = findById(injectedLayout, "sheet");
+  sheet.children.push({ id: "loupe", type: "pane", size: { px: 340 }, content: { mod: "loupe", props: { bare: true } } });
+  fs.writeFileSync(path.join(mergeHome, "layouts/Magpie.json"), JSON.stringify(injectedLayout, null, 2) + "\n");
+
+  powershell("$ErrorActionPreference = 'Stop'; & " + quote(standaloneInstaller) + " --no-switch; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", {
+    HERDR_APP_HOME: mergeHome,
+    HERDR_MAGPIE_RELEASE_BASE: remoteRelease.baseUrl,
+    HERDR_MAGPIE_VERSION: version,
+  });
+  const afterInstMerge = JSON.parse(fs.readFileSync(path.join(mergeHome, "layouts/Magpie.json"), "utf8"));
+  assert.deepEqual(afterInstMerge.link_handlers, ["loupe"], "install.ps1 preserves single-element link_handlers array");
+  assert.equal(afterInstMerge.options.custom_null, null, "install.ps1 preserves null custom option");
+  assert.ok(findById(afterInstMerge, "loupe"), "install.ps1 preserves injected loupe block");
+
+  fs.writeFileSync(path.join(mergeHome, "layouts/Magpie.json"), JSON.stringify(injectedLayout, null, 2) + "\n");
+  powershell("$ErrorActionPreference = 'Stop'; & " + quote(updater) + "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }", {
+    HERDR_APP_HOME: mergeHome,
+  });
+  const afterUpdMerge = JSON.parse(fs.readFileSync(path.join(mergeHome, "layouts/Magpie.json"), "utf8"));
+  assert.deepEqual(afterUpdMerge.link_handlers, ["loupe"], "updateScriptWindows preserves single-element link_handlers array");
+  assert.equal(afterUpdMerge.options.custom_null, null, "updateScriptWindows preserves null custom option");
+  assert.ok(findById(afterUpdMerge, "loupe"), "updateScriptWindows preserves injected loupe block");
+  console.log("PASS: install.ps1 and updateScriptWindows merge Magpie.json with null options and single-element arrays");
 } finally {
   if (mGuard) mGuard.dispose();
   m.dispose();

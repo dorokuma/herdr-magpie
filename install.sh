@@ -19,12 +19,16 @@ else
 fi
 
 TMP_DIR=""
+MERGE_TMP=""
 cleanup_install() {
+  if [ -n "$MERGE_TMP" ]; then
+    rm -rf "$MERGE_TMP" 2>/dev/null || true
+  fi
   if [ -n "$TMP_DIR" ]; then
     chmod -R u+w "$TMP_DIR" 2>/dev/null || true
     rm -rf "$TMP_DIR" 2>/dev/null || true
   fi
-  rm -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/.VERSION.new"
+  rm -f "$HERDR_HOME/mods/tabs-routing/.main.js.new" "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/.VERSION.new" "$HERDR_HOME/layouts/.Magpie.json.new"
 }
 # INT and TERM must end the script: a bare cleanup trap would delete the staged
 # files and then let the install carry on from them. exit runs the EXIT trap.
@@ -213,24 +217,199 @@ dev_artifact() {
   esac
   return 1
 }
-for src in "$SRC_DIR/layouts/"*; do
-  [ -e "$src" ] || continue
-  base="$(basename "$src")"
-  dev_artifact "$base" && continue
-  cp -r "$src" "$HERDR_HOME/layouts/"
-done
-for src in "$SRC_DIR/mods/tabs-routing/"*; do
-  base="$(basename "$src")"
-  [ "$base" = "main.js" ] && continue
-  dev_artifact "$base" && continue
-  cp -r "$src" "$HERDR_HOME/mods/tabs-routing/"
-done
-for src in "$SRC_DIR/mods/routing/"*; do
-  base="$(basename "$src")"
-  if [ "$base" = "config.json" ] || [ "$base" = "main.js" ] || [ "$base" = "VERSION" ]; then continue; fi
-  dev_artifact "$base" && continue
-  cp -r "$src" "$HERDR_HOME/mods/routing/"
-done
+copy_tree_filtered() {
+  local s="$1" d="$2" skip_top="${3:-}"
+  mkdir -p "$d"
+  local entry base
+  for entry in "$s"/* "$s"/.*; do
+    [ -e "$entry" ] || continue
+    base="$(basename "$entry")"
+    [ "$base" = "." ] || [ "$base" = ".." ] && continue
+    dev_artifact "$base" && continue
+    if [ -n "$skip_top" ]; then
+      case " $skip_top " in *" $base "*) continue ;; esac
+    fi
+    if [ -d "$entry" ]; then
+      copy_tree_filtered "$entry" "$d/$base" ""
+    elif [ -f "$entry" ]; then
+      cp "$entry" "$d/$base"
+    fi
+  done
+}
+copy_tree_filtered "$SRC_DIR/layouts" "$HERDR_HOME/layouts" "Magpie.json"
+copy_tree_filtered "$SRC_DIR/mods/tabs-routing" "$HERDR_HOME/mods/tabs-routing" "main.js"
+copy_tree_filtered "$SRC_DIR/mods/routing" "$HERDR_HOME/mods/routing" "config.json main.js VERSION"
+
+if [ -f "$SRC_DIR/layouts/Magpie.json" ]; then
+  if [ ! -f "$HERDR_HOME/layouts/Magpie.json" ]; then
+    cp "$SRC_DIR/layouts/Magpie.json" "$HERDR_HOME/layouts/.Magpie.json.new"
+    mv -f "$HERDR_HOME/layouts/.Magpie.json.new" "$HERDR_HOME/layouts/Magpie.json"
+  else
+    HAVE_PY3=0
+    if command -v python3 >/dev/null 2>&1; then
+      PY3_BIN="$(command -v python3)"
+      if [ "$(uname -s 2>/dev/null || echo)" = "Darwin" ] && [ "$PY3_BIN" = "/usr/bin/python3" ] && ! xcode-select -p >/dev/null 2>&1; then
+        HAVE_PY3=0
+      elif python3 -c "import json" >/dev/null 2>&1; then
+        HAVE_PY3=1
+      fi
+    fi
+    json_ok() {
+      if [ "$HAVE_PY3" = "1" ]; then
+        python3 -c "import json,sys; d=json.load(open(sys.argv[1], encoding='utf-8')); sys.exit(0 if isinstance(d, dict) else 1)" "$1" >/dev/null 2>&1
+      elif command -v node >/dev/null 2>&1; then
+        node --input-type=module -e "import fs from 'node:fs'; const d = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); process.exit(d && typeof d === 'object' && !Array.isArray(d) ? 0 : 1);" "$1" >/dev/null 2>&1
+      elif command -v jq >/dev/null 2>&1; then
+        jq -e 'type == "object"' "$1" >/dev/null 2>&1
+      else
+        return 0
+      fi
+    }
+    if ! json_ok "$HERDR_HOME/layouts/Magpie.json"; then
+      cp "$HERDR_HOME/layouts/Magpie.json" "$HERDR_HOME/layouts/Magpie.json.corrupt.$(date +%s).bak"
+      cp "$SRC_DIR/layouts/Magpie.json" "$HERDR_HOME/layouts/.Magpie.json.new"
+      mv -f "$HERDR_HOME/layouts/.Magpie.json.new" "$HERDR_HOME/layouts/Magpie.json"
+    else
+      MERGE_TMP="$(mktemp -d)"
+      MERGED=""
+      if [ -f "$SRC_DIR/mods/routing/layout-merge.js" ] && command -v node >/dev/null 2>&1; then
+        cp "$SRC_DIR/mods/routing/layout-merge.js" "$MERGE_TMP/layout-merge.mjs"
+        cat > "$MERGE_TMP/merge.mjs" <<'HM_JS'
+import fs from "node:fs";
+import url from "node:url";
+const [oldPath, newPath, outPath, modPath] = process.argv.slice(2);
+const load = (p) => { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch (_) { return null; } };
+const old = load(oldPath), fresh = load(newPath);
+if (!fresh || typeof fresh !== "object" || Array.isArray(fresh)) process.exit(2);
+const mod = await import(url.pathToFileURL(modPath).href);
+fs.writeFileSync(outPath, JSON.stringify(mod.mergeLayoutMagpie(old || {}, fresh), null, 2) + "\n");
+HM_JS
+        if node "$MERGE_TMP/merge.mjs" "$HERDR_HOME/layouts/Magpie.json" "$SRC_DIR/layouts/Magpie.json" "$MERGE_TMP/layout-merged.json" "$MERGE_TMP/layout-merge.mjs"; then
+          MERGED="$MERGE_TMP/layout-merged.json"
+        fi
+      fi
+      if [ -z "$MERGED" ] && [ "$HAVE_PY3" = "1" ]; then
+        cat > "$MERGE_TMP/merge.py" <<'HM_PY'
+import json, sys
+ANCHORS = ["sidebar", "sidebar-top", "sidebar-lists", "sidebar-footer", "spaces", "agents", "work", "tabs", "work-body", "work-bottom", "sheet", "main", "panel", "panel-body", "files", "changes", "routing"]
+CONTAINERS = ["sheet", "work-body", "panel-body", "sidebar", "sidebar-lists", "work", "work-bottom", "root"]
+def load(p):
+    try:
+        with open(p, "r", encoding="utf-8") as fh: return json.load(fh)
+    except Exception: return None
+def is_obj(v): return isinstance(v, dict)
+def nid(n): return n.get("id") if is_obj(n) and isinstance(n.get("id"), str) and n.get("id") else ""
+def kids(c): return c["children"] if is_obj(c) and isinstance(c.get("children"), list) else (c if isinstance(c, list) else None)
+def clone(v): return json.loads(json.dumps(v))
+def find(d, w):
+    if isinstance(d, list):
+        for i in d:
+            h = find(i, w)
+            if h is not None: return h
+        return None
+    if not is_obj(d): return None
+    if d.get("id") == w: return d
+    for v in d.values():
+        h = find(v, w)
+        if h is not None: return h
+    return None
+def anchors(d):
+    out = []
+    def walk(v, o):
+        if isinstance(v, list):
+            for i, it in enumerate(v):
+                if is_obj(it) and it.get("id") in ANCHORS: out.append((it, v, i, o))
+                walk(it, o)
+            return
+        if not is_obj(v): return
+        so = v if "id" in v else o
+        for it in v.values(): walk(it, so)
+    walk(d, None); return out
+def cids(v, s=None):
+    if s is None: s = set()
+    if isinstance(v, list):
+        for i in v: cids(i, s)
+        return s
+    if not is_obj(v): return s
+    i = nid(v)
+    if i: s.add(i)
+    for x in v.values(): cids(x, s)
+    return s
+def merge(old, new):
+    out = clone(new)
+    for k, v in old.items():
+        if k == "options":
+            b = new.get("options")
+            m = clone(b) if is_obj(b) else {}
+            if is_obj(v):
+                for ok, ov in v.items(): m.setdefault(ok, clone(ov))
+            out["options"] = m
+        elif k == "children": continue
+        elif k not in out: out[k] = clone(v)
+    oh, nh = old.get("link_handlers"), out.get("link_handlers")
+    if isinstance(oh, list) or isinstance(nh, list):
+        mh = []
+        for h in (nh if isinstance(nh, list) else []) + (oh if isinstance(oh, list) else []):
+            if h not in mh: mh.append(clone(h))
+        out["link_handlers"] = mh
+    wrapped = set()
+    for node, _p, _pos, owner in anchors(old):
+        nv = node.get("id")
+        if nv in wrapped: continue
+        tgt = next((e for e in anchors(out) if e[0].get("id") == nv), None)
+        if tgt is None: continue
+        oid = owner.get("id") if is_obj(owner) else None
+        if not oid or oid in ANCHORS or oid in CONTAINERS: continue
+        w = clone(owner); wk = kids(w)
+        if not isinstance(wk, list): continue
+        if any(nid(c) in ANCHORS and nid(c) != nv for c in wk): continue
+        at = next((i for i, c in enumerate(wk) if nid(c) == nv), -1)
+        if at < 0: continue
+        tn, tp, tpos, _to = tgt
+        nn = clone(tn)
+        if "size" in node: nn["size"] = clone(node["size"])
+        wk[at] = nn; w["children"] = wk; tp[tpos] = w; wrapped.add(nv)
+    gids = cids(out)
+    for cid in CONTAINERS:
+        on, nn = find(old, cid), find(out, cid)
+        ok, nk = kids(on), kids(nn)
+        if not isinstance(ok, list) or not isinstance(nk, list): continue
+        have = set(json.dumps(c, sort_keys=True) for c in nk)
+        taken = set(); at = -1; lp = 0
+        for cand in ok:
+            idv = nid(cand)
+            if idv:
+                hit = next((i for i, c in enumerate(nk) if nid(c) == idv), -1)
+                if hit >= 0: at = hit; continue
+            if any(d in gids for d in cids(cand)): continue
+            sig = json.dumps(cand, sort_keys=True)
+            if sig in have or sig in taken: continue
+            taken.add(sig); cp = clone(cand)
+            if at >= 0: pos = at + 1; nk.insert(pos, cp); at = pos
+            else: nk.insert(lp, cp); lp += 1
+            have.add(sig); cids(cp, gids)
+        if is_obj(nn): nn["children"] = nk
+    return out
+old, new = load(sys.argv[1]), load(sys.argv[2])
+if not isinstance(new, dict): sys.exit(2)
+with open(sys.argv[3], "w", encoding="utf-8") as fh:
+    json.dump(merge(old if isinstance(old, dict) else {}, new), fh, indent=2, ensure_ascii=False); fh.write("\n")
+HM_PY
+        if python3 "$MERGE_TMP/merge.py" "$HERDR_HOME/layouts/Magpie.json" "$SRC_DIR/layouts/Magpie.json" "$MERGE_TMP/layout-merged.json"; then
+          MERGED="$MERGE_TMP/layout-merged.json"
+        fi
+      fi
+      if [ -n "$MERGED" ] && [ -s "$MERGED" ] && json_ok "$MERGED"; then
+        cp "$MERGED" "$HERDR_HOME/layouts/.Magpie.json.new"
+        mv -f "$HERDR_HOME/layouts/.Magpie.json.new" "$HERDR_HOME/layouts/Magpie.json"
+      else
+        echo "install.sh: warning: could not merge layouts/Magpie.json; kept existing layout unchanged" >&2
+      fi
+      rm -rf "$MERGE_TMP"
+      MERGE_TMP=""
+    fi
+  fi
+fi
 for mod in routing tabs-routing; do
   for dst in "$HERDR_HOME/mods/$mod/"*.js; do
     [ -e "$dst" ] || continue

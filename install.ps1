@@ -96,7 +96,7 @@
         throw 'install.ps1: could not resolve a valid release version. Set HERDR_MAGPIE_VERSION=X.Y.Z and run again.'
       }
 
-      $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('herdr-magpie-' + [Guid]::NewGuid().ToString('N'))
+      $Tmp = Join-Path ([IO.Path]::GetTempPath()) ('hm-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
       New-Item -ItemType Directory -Force -Path $Tmp | Out-Null
 
       # a connection to GitHub that drops mid-handshake is common on some
@@ -222,7 +222,9 @@
       $dstRoot = [IO.Path]::GetFullPath($DstDir)
       Get-ChildItem -LiteralPath $srcRoot -Recurse -File -Force | ForEach-Object {
         $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\')
-        if (($null -ne $Skip) -and (& $Skip $rel.Split('\')[0])) { return }
+        $parts = $rel.Split('\')
+        if (($null -ne $Skip) -and (& $Skip $parts[0])) { return }
+        foreach ($seg in $parts) { if (Test-DevArtifact $seg) { return } }
         $target = Join-Path $dstRoot $rel
         $parent = [IO.Path]::GetDirectoryName($target)
         if (-not [IO.Directory]::Exists($parent)) {
@@ -241,11 +243,12 @@
     $NestedIcons = [IO.Path]::GetFullPath((Join-Path $HerdrHome 'mods\routing\icons\icons'))
     if (Test-Path -LiteralPath $NestedIcons) {
       $ExtNested = if ($NestedIcons.StartsWith('\\?\')) { $NestedIcons } elseif ($NestedIcons.StartsWith('\\')) { '\\?\UNC\' + $NestedIcons.Substring(2) } else { '\\?\' + $NestedIcons }
-      try { & $env:ComSpec /c rd /s /q "$ExtNested" 2>$null | Out-Null } catch { }
+      $env:__HM_RM = $ExtNested
+      try { & $env:ComSpec /d /v:on /c 'rd /s /q "!__HM_RM!"' 2>$null | Out-Null } catch { } finally { Remove-Item Env:\__HM_RM -ErrorAction SilentlyContinue }
       $global:LASTEXITCODE = 0
       if (Test-Path -LiteralPath $NestedIcons) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $NestedIcons }
     }
-    Copy-Tree (Join-Path $SrcDir 'layouts') (Join-Path $HerdrHome 'layouts') { param($n) Test-DevArtifact $n }
+    Copy-Tree (Join-Path $SrcDir 'layouts') (Join-Path $HerdrHome 'layouts') { param($n) ($n -eq 'Magpie.json') -or (Test-DevArtifact $n) }
     Copy-Tree (Join-Path $SrcDir 'mods\routing') (Join-Path $HerdrHome 'mods\routing') { param($n) ($n -eq 'config.json') -or ($n -eq 'main.js') -or ($n -eq 'VERSION') -or (Test-DevArtifact $n) }
     Copy-Tree (Join-Path $SrcDir 'mods\tabs-routing') (Join-Path $HerdrHome 'mods\tabs-routing') { param($n) ($n -eq 'main.js') -or (Test-DevArtifact $n) }
     foreach ($mod in @('mods\routing', 'mods\tabs-routing')) {
@@ -283,6 +286,142 @@
     $StagedFiles += $TmpMain
     Copy-Item -Force -LiteralPath (Join-Path $SrcDir 'mods\routing\main.js') -Destination $TmpMain
     Move-AtomicFile $TmpMain $DstMain
+
+    $SrcLayout = Join-Path $SrcDir 'layouts\Magpie.json'
+    if (Test-Path -LiteralPath $SrcLayout -PathType Leaf) {
+      $DstLayout = Join-Path $HerdrHome 'layouts\Magpie.json'
+      $TmpLayout = Join-Path $HerdrHome 'layouts\.Magpie.json.new'
+      $StagedFiles += $TmpLayout
+      if (-not (Test-Path -LiteralPath $DstLayout -PathType Leaf)) {
+        Copy-Item -Force -LiteralPath $SrcLayout -Destination $TmpLayout
+        Move-AtomicFile $TmpLayout $DstLayout
+      } else {
+        $HasJsonDepth = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('Depth')
+        $HasNoEnum = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('NoEnumerate')
+        function From-JsonText($Text) {
+          if ($HasJsonDepth -and $HasNoEnum) { return ,($Text | ConvertFrom-Json -Depth 32 -NoEnumerate) }
+          if ($HasJsonDepth) { return ,($Text | ConvertFrom-Json -Depth 32) }
+          return ,($Text | ConvertFrom-Json)
+        }
+        $OldDoc = $null
+        try {
+          $OldDoc = From-JsonText (Get-Content -Raw -Encoding UTF8 -LiteralPath $DstLayout)
+          if ($null -eq $OldDoc -or $OldDoc -is [array] -or -not ($OldDoc -is [psobject])) { $OldDoc = $null }
+        } catch { $OldDoc = $null }
+        if ($null -eq $OldDoc) {
+          $Ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          Copy-Item -Force -LiteralPath $DstLayout -Destination (Join-Path $HerdrHome "layouts\Magpie.json.corrupt.$Ts.bak")
+          Copy-Item -Force -LiteralPath $SrcLayout -Destination $TmpLayout
+          Move-AtomicFile $TmpLayout $DstLayout
+        } else {
+          try {
+            $NewDoc = From-JsonText (Get-Content -Raw -Encoding UTF8 -LiteralPath $SrcLayout)
+            $Anchors = @('sidebar','sidebar-top','sidebar-lists','sidebar-footer','spaces','agents','work','tabs','work-body','work-bottom','sheet','main','panel','panel-body','files','changes','routing')
+            $Containers = @('sheet','work-body','panel-body','sidebar','sidebar-lists','work','work-bottom','root')
+            function Clone-Obj($Obj) { if ($null -eq $Obj) { return $null }; return ,(From-JsonText (ConvertTo-Json -InputObject $Obj -Depth 32 -Compress)) }
+            function Get-NodeId($Node) { if ($Node -is [psobject] -and $Node.PSObject.Properties['id'] -and $Node.id -is [string] -and $Node.id) { return $Node.id }; return '' }
+            function Find-ById($Val, $Wanted) {
+              if ($Val -is [array]) { foreach ($it in $Val) { $h = Find-ById $it $Wanted; if ($null -ne $h) { return $h } }; return $null }
+              if (-not ($Val -is [psobject])) { return $null }
+              if ((Get-NodeId $Val) -eq $Wanted) { return $Val }
+              foreach ($p in $Val.PSObject.Properties) { $h = Find-ById $p.Value $Wanted; if ($null -ne $h) { return $h } }
+              return $null
+            }
+            function Collect-Ids($Val, $Set) {
+              if ($Val -is [array]) { foreach ($it in $Val) { Collect-Ids $it $Set }; return }
+              if (-not ($Val -is [psobject])) { return }
+              $nid = Get-NodeId $Val; if ($nid) { [void]$Set.Add($nid) }
+              foreach ($p in $Val.PSObject.Properties) { Collect-Ids $p.Value $Set }
+            }
+            function Locate-Anchors($Val, $Owner, $List) {
+              if ($Val -is [array]) {
+                for ($i = 0; $i -lt $Val.Count; $i++) {
+                  $it = $Val[$i]; $aid = Get-NodeId $it
+                  if ($aid -and ($Anchors -contains $aid)) { [void]$List.Add(@{ id=$aid; node=$it; owner=$Owner; index=$i }) }
+                  Locate-Anchors $it $Owner $List
+                }; return
+              }
+              if (-not ($Val -is [psobject])) { return }
+              $selfOwner = if (Get-NodeId $Val) { $Val } else { $Owner }
+              foreach ($p in $Val.PSObject.Properties) { Locate-Anchors $p.Value $selfOwner $List }
+            }
+            $Out = Clone-Obj $NewDoc
+            foreach ($p in $OldDoc.PSObject.Properties) {
+              if ($p.Name -eq 'children') { continue }
+              if ($p.Name -eq 'options') {
+                if (-not $Out.PSObject.Properties['options'] -or $null -eq $Out.options) { $Out | Add-Member -Force -NotePropertyName 'options' -NotePropertyValue ([pscustomobject]@{}) }
+                if ($p.Value -is [psobject]) { foreach ($op in $p.Value.PSObject.Properties) { if (-not $Out.options.PSObject.Properties[$op.Name]) { $Out.options | Add-Member -Force -NotePropertyName $op.Name -NotePropertyValue (Clone-Obj $op.Value) } } }
+              } elseif (-not $Out.PSObject.Properties[$p.Name]) {
+                $Out | Add-Member -Force -NotePropertyName $p.Name -NotePropertyValue (Clone-Obj $p.Value)
+              }
+            }
+            $oldLH = if ($OldDoc.PSObject.Properties['link_handlers'] -and $OldDoc.link_handlers -is [array]) { @($OldDoc.link_handlers) } else { @() }
+            $newLH = if ($Out.PSObject.Properties['link_handlers'] -and $Out.link_handlers -is [array]) { @($Out.link_handlers) } else { @() }
+            if ($oldLH.Count -gt 0 -or $newLH.Count -gt 0) {
+              $mergedLH = [System.Collections.ArrayList]@()
+              foreach ($h in ($newLH + $oldLH)) { $hs = (ConvertTo-Json -InputObject $h -Depth 16 -Compress); if (-not ($mergedLH | Where-Object { (ConvertTo-Json -InputObject $_ -Depth 16 -Compress) -eq $hs })) { [void]$mergedLH.Add((Clone-Obj $h)) } }
+              $Out | Add-Member -Force -NotePropertyName 'link_handlers' -NotePropertyValue @($mergedLH)
+            }
+            $oldFound = [System.Collections.ArrayList]@(); Locate-Anchors $OldDoc $null $oldFound
+            $wrapped = [System.Collections.Generic.HashSet[string]]::new()
+            foreach ($of in $oldFound) {
+              if ($wrapped.Contains($of.id)) { continue }
+              $curFound = [System.Collections.ArrayList]@(); Locate-Anchors $Out $null $curFound
+              $tgt = $null; foreach ($nf in $curFound) { if ($nf.id -eq $of.id) { $tgt = $nf; break } }
+              if ($null -eq $tgt) { continue }
+              $oid = Get-NodeId $of.owner
+              if (-not $oid -or ($Anchors -contains $oid) -or ($Containers -contains $oid)) { continue }
+              $wrap = Clone-Obj $of.owner
+              if (-not ($wrap.PSObject.Properties['children'] -and $wrap.children -is [array])) { continue }
+              $hasOtherAnchor = $false; foreach ($wk in $wrap.children) { $wkid = Get-NodeId $wk; if ($wkid -and $wkid -ne $of.id -and ($Anchors -contains $wkid)) { $hasOtherAnchor = $true; break } }
+              if ($hasOtherAnchor) { continue }
+              $at = -1; for ($wi = 0; $wi -lt $wrap.children.Count; $wi++) { if ((Get-NodeId $wrap.children[$wi]) -eq $of.id) { $at = $wi; break } }
+              if ($at -lt 0) { continue }
+              $freshNode = Clone-Obj $tgt.node
+              if ($of.node.PSObject.Properties['size']) { $freshNode | Add-Member -Force -NotePropertyName 'size' -NotePropertyValue (Clone-Obj $of.node.size) }
+              $wkArr = @($wrap.children); $wkArr[$at] = $freshNode; $wrap.children = $wkArr
+              if ($tgt.owner -is [psobject] -and $tgt.owner.PSObject.Properties['children'] -and $tgt.owner.children -is [array]) {
+                $tArr = @($tgt.owner.children); $tArr[$tgt.index] = $wrap; $tgt.owner.children = $tArr; [void]$wrapped.Add($of.id)
+              }
+            }
+            $globalIds = [System.Collections.Generic.HashSet[string]]::new(); Collect-Ids $Out $globalIds
+            foreach ($cid in $Containers) {
+              $oC = Find-ById $OldDoc $cid; $nC = Find-ById $Out $cid
+              if (-not ($oC -is [psobject] -and $oC.PSObject.Properties['children'] -and $oC.children -is [array])) { continue }
+              if (-not ($nC -is [psobject] -and $nC.PSObject.Properties['children'] -and $nC.children -is [array])) { continue }
+              $outKids = [System.Collections.ArrayList]@($nC.children)
+              $have = [System.Collections.Generic.HashSet[string]]::new(); foreach ($nk in $outKids) { [void]$have.Add((ConvertTo-Json -InputObject $nk -Depth 32 -Compress)) }
+              $taken = [System.Collections.Generic.HashSet[string]]::new()
+              $at = -1
+              $leadPos = 0
+              foreach ($cand in $oC.children) {
+                $kidId = Get-NodeId $cand
+                if ($kidId) {
+                  $hit = -1; for ($ki = 0; $ki -lt $outKids.Count; $ki++) { if ((Get-NodeId $outKids[$ki]) -eq $kidId) { $hit = $ki; break } }
+                  if ($hit -ge 0) { $at = $hit; continue }
+                }
+                $candIds = [System.Collections.Generic.HashSet[string]]::new(); Collect-Ids $cand $candIds
+                $collides = $false; foreach ($ci in $candIds) { if ($globalIds.Contains($ci)) { $collides = $true; break } }
+                if ($collides) { continue }
+                $sig = (ConvertTo-Json -InputObject $cand -Depth 32 -Compress)
+                if ($have.Contains($sig) -or $taken.Contains($sig)) { continue }
+                [void]$taken.Add($sig)
+                $copy = Clone-Obj $cand
+                if ($at -ge 0) { $pos = $at + 1; $outKids.Insert($pos, $copy); $at = $pos } else { $outKids.Insert($leadPos, $copy); $leadPos++ }
+                [void]$have.Add($sig); Collect-Ids $copy $globalIds
+              }
+              $nC.children = @($outKids)
+            }
+            $JsonOut = (ConvertTo-Json -InputObject $Out -Depth 32) + "`n"
+            [void](From-JsonText $JsonOut)
+            [IO.File]::WriteAllText($TmpLayout, $JsonOut, [Text.UTF8Encoding]::new($false))
+            Move-AtomicFile $TmpLayout $DstLayout
+          } catch {
+            [Console]::Error.WriteLine("install.ps1: warning: could not merge layouts/Magpie.json; kept existing layout unchanged: $($_.Exception.Message)")
+          }
+        }
+      }
+    }
 
     $SrcVer = Join-Path $SrcDir 'mods\routing\VERSION'
     if (Test-Path -LiteralPath $SrcVer -PathType Leaf) {

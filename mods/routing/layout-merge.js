@@ -10,7 +10,7 @@
 // external imports so both QuickJS and standalone Node (without node_modules)
 // can import this module directly during self-updates.
 export const UPDATE_LAYOUT_ANCHORS = [
-  "sidebar", "sidebar-top", "sidebar-lists", "sidebar-footer",
+  "sidebar", "sidebar-top", "sidebar-lists", "sidebar-footer", "spaces", "agents",
   "work", "tabs", "work-body", "work-bottom", "sheet", "main", "panel", "panel-body", "files", "changes", "routing",
 ];
 export const UPDATE_LAYOUT_CONTAINERS = [
@@ -165,20 +165,31 @@ function restoreInjectedChildren(oldKids, newKids, globalIds) {
   const placedIds = globalIds || collectIds(out);
   const taken = new Set();
   let anchorIdx = -1;
+  let leadingPos = 0;
   for (const oldNode of oldKids) {
     const oid = isPlainObject(oldNode) && typeof oldNode.id === "string" ? oldNode.id : "";
     if (oid) {
       const hitIdx = out.findIndex((k) => isPlainObject(k) && k.id === oid);
       if (hitIdx >= 0) { anchorIdx = hitIdx; continue; }
-      if (placedIds.has(oid)) continue;
     }
+    const candIds = collectIds(oldNode);
+    let collides = false;
+    for (const cid of candIds) {
+      if (placedIds.has(cid)) { collides = true; break; }
+    }
+    if (collides) continue;
     const sig = JSON.stringify(oldNode);
     if (have.has(sig) || taken.has(sig)) continue;
     taken.add(sig);
-    const at = anchorIdx >= 0 ? anchorIdx + 1 : out.length;
     const copy = clone(oldNode);
-    out.splice(at, 0, copy);
-    anchorIdx = at;
+    if (anchorIdx >= 0) {
+      const at = anchorIdx + 1;
+      out.splice(at, 0, copy);
+      anchorIdx = at;
+    } else {
+      out.splice(leadingPos, 0, copy);
+      leadingPos += 1;
+    }
     have.add(sig);
     collectIds(copy, placedIds);
   }
@@ -197,15 +208,15 @@ export function mergeLayoutMagpie(oldDoc, newDoc) {
 
   // Known nodes take the new definition; a wrapper the old document put around
   // one is rebuilt around it, and the wrapper's siblings stay where they were.
+  // Locate each anchor dynamically in `out` so nested custom wrappers (e.g.
+  // an outer wrapper around `sidebar` plus an inner wrapper around
+  // `sidebar-footer`) never write into a detached cloned array.
   const oldFound = locateAnchors(oldDoc);
-  const newFound = locateAnchors(out);
-  const newById = new Map();
-  for (const f of newFound) if (!newById.has(f.id)) newById.set(f.id, f);
   const wrappedIds = new Set();
   for (const f of oldFound) {
-    const target = newById.get(f.id);
-    if (!target) continue;
     if (wrappedIds.has(f.id)) continue;
+    const target = locateAnchors(out).find((nf) => nf.id === f.id);
+    if (!target) continue;
     // Only a custom wrapper counts: when the old anchor already sat directly in
     // a known container (anchor or container id) at the same place, the release's
     // definition stands as-is and there is nothing to rebuild around.
