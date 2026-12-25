@@ -232,7 +232,7 @@ export function mergeLayoutMagpie(oldDoc, newDoc) {
     const oldOwner = f.owner;
     if (!isPlainObject(oldOwner) || typeof oldOwner.id !== "string" || !oldOwner.id) continue;
     if (UPDATE_LAYOUT_ANCHORS.includes(oldOwner.id) || UPDATE_LAYOUT_CONTAINERS.includes(oldOwner.id)) continue;
-    if (oldOwner.id === target.owner?.id && f.parent === target.parent) continue;
+    if (oldOwner.id === target.owner?.id || findNodeById(out, oldOwner.id)) continue;
     const freshNode = clone(target.node);
     const wrapper = rewrap(oldOwner, f.node, freshNode);
     if (wrapper === freshNode) continue;

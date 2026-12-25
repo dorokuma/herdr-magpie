@@ -1340,12 +1340,15 @@ export const gatewayMethods = {
     let stateChanged = !prevRestricted || didReset;
     const rawRoutes = Array.isArray(d.routes) ? d.routes : [];
     for (const ev of rawRoutes) {
-      const mapped = this._normalizeRouteEvent(ev, this.routes.get(
-        (typeof ev?.id === "number" && Number.isFinite(ev.id)) ? ev.id : String(ev?.id ?? "").trim(),
-      ), nowMs);
+      const evId = (typeof ev?.id === "number" && Number.isFinite(ev.id)) ? ev.id : String(ev?.id ?? "").trim();
+      const prev = this.routes.get(evId);
+      const mapped = this._normalizeRouteEvent(ev, prev, nowMs);
       if (!mapped) continue;
       seenIds.add(mapped.id);
-      const prev = this.routes.get(mapped.id);
+      const prevSeenAt = Number(prev?._seenAt) || 0;
+      const inFlightChanged = !mapped.done && (!prev || routeContentSignature(mapped) !== routeContentSignature(prev));
+      if (inFlightChanged) mapped._seenAt = nowMs;
+      else if (prevSeenAt > 0) mapped._seenAt = prevSeenAt;
       const changed = !prev || prev.done !== mapped.done || prev.status !== mapped.status
         || prev.ms !== mapped.ms || prev.phase !== mapped.phase || (prev.tries?.length || 0) !== (mapped.tries?.length || 0);
       if (changed) stateChanged = true;

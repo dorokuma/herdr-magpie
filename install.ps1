@@ -371,6 +371,7 @@
               if ($null -eq $tgt) { continue }
               $oid = Get-NodeId $of.owner
               if (-not $oid -or ($Anchors -contains $oid) -or ($Containers -contains $oid)) { continue }
+              if ($null -ne (Find-ById $Out $oid)) { continue }
               $wrap = Clone-Obj $of.owner
               if (-not ($wrap.PSObject.Properties['children'] -and $wrap.children -is [array])) { continue }
               $hasOtherAnchor = $false; foreach ($wk in $wrap.children) { $wkid = Get-NodeId $wk; if ($wkid -and $wkid -ne $of.id -and ($Anchors -contains $wkid)) { $hasOtherAnchor = $true; break } }

@@ -360,6 +360,7 @@ def merge(old, new):
         if tgt is None: continue
         oid = owner.get("id") if is_obj(owner) else None
         if not oid or oid in ANCHORS or oid in CONTAINERS: continue
+        if find(out, oid) is not None: continue
         w = clone(owner); wk = kids(w)
         if not isinstance(wk, list): continue
         if any(nid(c) in ANCHORS and nid(c) != nv for c in wk): continue

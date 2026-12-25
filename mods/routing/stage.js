@@ -886,11 +886,15 @@ export const stageMethods = {
     const seat = this.seatOf(r, f.tryIndex);
     if (!seat) {
       if (r.done) f.state = "gone";
-      else f.tryIndex++;
+      else if (f.tryIndex + 1 < (r.tries?.length || 0)) f.tryIndex++;
       return;
     }
     f.seat = seat;
-    if (!this.outSegs(f)) { f.seat = null; f.tryIndex++; return; }
+    if (!this.outSegs(f)) {
+      f.seat = null;
+      if (f.tryIndex + 1 < (r.tries?.length || 0)) f.tryIndex++;
+      return;
+    }
     this.flyTo(f, () => this.outSegs(f) || [], "out",
       (/** @type {number} */ L) => Math.max(1600, Math.min(7200, 5600 * L / 900)), { bird: "req" });
   },

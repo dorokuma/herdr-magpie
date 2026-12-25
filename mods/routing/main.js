@@ -656,8 +656,13 @@ export default class Routing extends View {
     // (or its try) finishes, frames are owed again so the flight can land,
     // shake and be reaped instead of pinning a dead bird on the stage.
     for (const f of this.flights.values()) {
-      if (f.state === "fly" || f.state === "wait" || f.state === "away") return true;
+      if (f.state === "fly" || f.state === "away") return true;
       const r = this.routes.get(f.id);
+      if (f.state === "wait") {
+        if (!r || r.done) return true;
+        if (this.agentIndex(f.agent) >= 0 && this.seatOf(r, f.tryIndex)) return true;
+        continue;
+      }
       if (f.state === "held") {
         const tr = r?.tries?.[f.tryIndex];
         if (r && !r.done && tr && !tr.done) continue;

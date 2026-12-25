@@ -2195,4 +2195,35 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     "install.ps1 merges and atomically swaps layouts/Magpie.json");
   assert.ok(psInst.includes("foreach ($seg in $parts) { if (Test-DevArtifact $seg)"),
     "install.ps1 checks dev artifacts on every path segment");
+  assert.ok(psUpd.includes("Find-ById $Out $oid") && psInst.includes("Find-ById $Out $oid"),
+    "Windows layout merge copies skip re-wrapping IDs already present in $Out");
+});
+
+test("layout-merge skips re-wrapping custom wrapper IDs already present in newDoc (JS + Python parity)", async () => {
+  const { mergeLayoutMagpie } = await import(pathToFileURL(path.join(ROOT, "mods/routing/layout-merge.js")).href);
+  const doc = { id: "root", children: [{ id: "custom-wrap", children: [{ id: "routing", size: 1 }] }] };
+  const merged = mergeLayoutMagpie(doc, doc);
+  assert.deepEqual(merged, doc, "JS mergeLayoutMagpie must not double-wrap shared custom wrapper IDs");
+
+  const pySrc = fs.readFileSync(path.join(ROOT, "install.sh"), "utf8");
+  assert.ok(pySrc.includes("if find(out, oid) is not None: continue"), "install.sh merge skips existing wrapper IDs");
+  const updSrc = fs.readFileSync(path.join(ROOT, "mods/routing/updater.js"), "utf8");
+  assert.ok(updSrc.includes("if find(out, owner_id) is not None:"), "updater.js POSIX merge skips existing wrapper IDs");
+  if (process.platform !== "win32") {
+    const pyMatch = /<<'HM_PY'\n([\s\S]*?)\nHM_PY/.exec(pySrc);
+    assert.ok(pyMatch, "install.sh contains embedded HM_PY merge script");
+    const pyDir = tmpdir("hm-py-wrap");
+    const pyOld = path.join(pyDir, "old.json");
+    const pyNew = path.join(pyDir, "new.json");
+    const pyOut = path.join(pyDir, "out.json");
+    fs.writeFileSync(pyOld, JSON.stringify(doc));
+    fs.writeFileSync(pyNew, JSON.stringify(doc));
+    const pyRes = spawnSync("python3", ["-c", pyMatch[1], pyOld, pyNew, pyOut], { encoding: "utf8" });
+    assert.equal(pyRes.status, 0, pyRes.stderr || pyRes.stdout);
+    assert.deepEqual(
+      JSON.parse(fs.readFileSync(pyOut, "utf8")),
+      doc,
+      "install.sh Python merge must not double-wrap shared custom wrapper IDs",
+    );
+  }
 });

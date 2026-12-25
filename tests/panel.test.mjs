@@ -4728,3 +4728,77 @@ test("PR24 regression: switch away from keyed gateway while .gw-auth write is in
   );
   o.close();
 });
+
+test("route-events fallback renews _seenAt only on changed in-flight snapshots so >120s tasks keep animating", async (t) => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+  const m = await loadMod();
+  const o = m.make({
+    loaded: true, offline: "", traceRestricted: true, stageStyle: "magpie",
+    _lastPanelVisible: true, _lastWinVisible: true, _lastWinActive: true,
+  });
+  const startIso = new Date(now).toISOString();
+  const ev = { id: "re-1", agent: "codex", provider: "openai", model: "gpt-6.3", phase: "streaming", done: false, ms: 500, time: startIso };
+  assert.equal(o.applyRouteEventsSnapshot({ cursor: "1", routes: [ev] }, m.cx), true);
+  const stamp = o.routes.get("re-1")._seenAt;
+  assert.equal(stamp, now);
+  now += 5000;
+  assert.equal(o.applyRouteEventsSnapshot({ cursor: "2", routes: [ev] }, m.cx), true);
+  assert.equal(o.routes.get("re-1")._seenAt, stamp, "identical keepalive route-event cannot renew _seenAt");
+  now += 130_000;
+  o.flights.set("re-1", { id: "re-1", agent: "codex", seat: "openai", state: "held", tryIndex: 0 });
+  assert.equal(o.needsFrameLoop(), false, "silent >120s route-event stops frame loop");
+  assert.equal(o.applyRouteEventsSnapshot({ cursor: "3", routes: [{ ...ev, ms: 135_500 }] }, m.cx), true);
+  assert.equal(o.routes.get("re-1")._seenAt, now, "progressed route-event renews _seenAt");
+  assert.equal(o.needsFrameLoop(), true, "fresh _seenAt keeps >120s route-event animating");
+  now += 120_001;
+  assert.equal(o.needsFrameLoop(), false, "loop stops again once progress stops for >120s");
+  o.close();
+});
+
+test("stalled wait flights respect FRAME_LOOP_MAX_MS and beginTry does not skip past tries.length", async (t) => {
+  const realNow = Date.now;
+  let now = 1_700_000_000_000;
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+  const m = await loadMod();
+  const o = m.make({
+    loaded: true, offline: "", stageStyle: "magpie",
+    _lastPanelVisible: true, _lastWinVisible: true, _lastWinActive: true,
+  });
+  const oldIso = new Date(now - 130_000).toISOString();
+  // > MAX_AGENTS (4): oldest agent a1 is evicted from stage
+  for (let i = 1; i <= 5; i++) {
+    const id = 100 + i;
+    o.routes.set(id, { id, agent: `a${i}`, time: oldIso, done: false, _seenAt: now - 130_000, tries: [{ id: `s${i}`, provider: `s${i}`, done: false }] });
+  }
+  o.recompute();
+  o.flights.set(101, { id: 101, agent: "a1", state: "wait", tryIndex: 0 });
+  assert.equal(o.agentIndex("a1"), -1);
+  assert.equal(o.needsFrameLoop(), false, "wait flight for evicted off-stage agent stops after 120s");
+
+  // > MAX_ACCOUNTS (6): tryIndex never advances past tries.length - 1
+  o.routes.clear();
+  o.flights.clear();
+  for (let i = 1; i <= 7; i++) {
+    const id = 200 + i;
+    o.routes.set(id, { id, agent: "codex", time: oldIso, done: false, _seenAt: now - 130_000, tries: [{ id: `acct${i}`, provider: `acct${i}`, done: false }] });
+  }
+  o.recompute();
+  const fWait = { id: 201, agent: "codex", state: "wait", tryIndex: 0 };
+  o.flights.set(201, fWait);
+  o.beginTry(fWait, o.routes.get(201));
+  assert.equal(fWait.tryIndex, 0, "single-try route never increments tryIndex past 0 while seat is off-stage");
+  assert.equal(o.needsFrameLoop(), false, "wait flight with off-stage seat stops after 120s");
+
+  // Empty tries array
+  o.routes.clear();
+  o.flights.clear();
+  o.routes.set(301, { id: 301, agent: "codex", time: oldIso, done: false, _seenAt: now - 130_000, tries: [] });
+  o.recompute();
+  o.flights.set(301, { id: 301, agent: "codex", state: "wait", tryIndex: 0 });
+  assert.equal(o.needsFrameLoop(), false, "wait flight with empty tries stops after 120s");
+  o.close();
+});
