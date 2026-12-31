@@ -7289,7 +7289,8 @@ test("debugPerf stays off with zero allocations and flushes opt-in diagnostics f
     o.onIdleHeartbeat(m.cx);
     await flushMicrotasks(20);
     assert.ok(writes.length >= 1, "heartbeat flush writes debug-perf.log");
-    assert.ok(writes.at(-1).p.endsWith("/mods/routing/debug-perf.log"), "log lands under mods/routing");
+    assert.ok(writes.at(-1).p.endsWith("/data/routing/debug-perf.log"), "log lands under data/routing");
+    assert.equal(writes.some((w) => w.p.includes("/mods/routing/debug-perf.log")), false, "log never writes under mods/routing");
     const line = JSON.parse(writes.at(-1).text.trim().split("\n").at(-1));
     for (const key of ["t", "windowMs", "ticks", "tickHz", "tickMsAvg", "tickMsMax", "tickGapMaxMs", "steps", "stepMsAvg", "stepMsMax", "delivered", "animOnly", "animFail", "heartbeats", "timerActive", "timerMs", "sinceTickMs", "active", "visible", "panel", "needsLoop", "stageEnt", "animEnt", "reqEnt", "routes", "unfinished", "oldestAgeMs", "flights", "stops", "lastStop", "tickErr"]) {
       assert.ok(Object.hasOwn(line, key), `perf line carries ${key}`);
@@ -14569,6 +14570,91 @@ test("persisted stage style selects the initial frame interval and same-interval
     assert.equal(o._frameTimer, timerHandle, `same-interval ensureFrameTimer keeps the ${style} timer handle`);
     assert.equal(m.cx.timers.length, timerCount, `same-interval ensureFrameTimer does not rebuild the ${style} timer`);
     assert.equal(frameTimers[0].canceled, false, `same-interval ensureFrameTimer leaves the ${style} timer live`);
+    o.close();
+  }
+});
+
+test("HERDR-01 regression: hung curl execs are bounded under repeated 60s watchdog restarts and raceWithTimeout fires cancel/abort", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  let inflightExecs = 0;
+  let maxInflightExecs = 0;
+  const seenCurlArgs = [];
+  const resolvers = [];
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd, args = []) => {
+      if (cmd === "curl") {
+        seenCurlArgs.push([...args]);
+        inflightExecs += 1;
+        if (inflightExecs > maxInflightExecs) maxInflightExecs = inflightExecs;
+        return new Promise((resolve) => { resolvers.push(() => { inflightExecs -= 1; resolve({ code: 0, stdout: '{"object":"trace","events":[],"seq":0}\n__HERDR_STATUS__:200', stderr: "" }); }); });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  o._bootPollingRequested = true;
+  o._livePolling = true;
+  o._quotaPolling = true;
+  o._pollCx = m.cx;
+  o._rootCx = m.cx;
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    o._lastPollActivityAt = fakeNow;
+    void o.poll(m.cx);
+    void o.pollQuota(m.cx);
+    await flushMicrotasks(8);
+    assert.ok(inflightExecs >= 1, "initial poll launches hung curl exec");
+
+    // Probe: advance >60s repeatedly and invoke onIdleHeartbeat 6 times while curl never settles.
+    for (let i = 0; i < 6; i++) {
+      fakeNow += 61000;
+      o.onIdleHeartbeat(m.cx);
+      await flushMicrotasks(8);
+    }
+    assert.ok(
+      maxInflightExecs <= 4,
+      `hung curl execs must be capped instead of piling up linearly (got maxInflightExecs=${maxInflightExecs})`,
+    );
+    assert.ok(seenCurlArgs.length > 0, "captured curl invocations");
+    for (const args of seenCurlArgs) {
+      assert.ok(args.includes("--connect-timeout"), `curl args missing --connect-timeout: ${args.join(" ")}`);
+      assert.ok(args.includes("--max-time"), `curl args missing --max-time: ${args.join(" ")}`);
+    }
+
+    // Verify raceWithTimeout invokes cancel callback and AbortController on timeout.
+    let cancelCalls = 0;
+    let aborted = false;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : { abort() { aborted = true; } };
+    if (ctrl.signal) ctrl.signal.addEventListener("abort", () => { aborted = true; });
+    const never = new Promise(() => {});
+    const raceP = o.raceWithTimeout(m.cx, never, 50, "probe cancel", {
+      abortController: ctrl,
+      onTimeout: () => { cancelCalls += 1; },
+    });
+    m.cx.advance(60);
+    await assert.rejects(raceP, /timed out/);
+    assert.equal(cancelCalls, 1, "raceWithTimeout invokes onTimeout cancel callback");
+    assert.equal(aborted, true, "raceWithTimeout aborts AbortController on timeout");
+
+    // Once hung execs finally settle, slots are released and polling can resume.
+    const beforeResumeCalls = seenCurlArgs.length;
+    while (resolvers.length) resolvers.shift()();
+    await flushMicrotasks(12);
+    assert.ok(seenCurlArgs.length > beforeResumeCalls, "polling resumes once hung execs settle and free slots");
+    o.close();
+    while (resolvers.length) resolvers.shift()();
+    await flushMicrotasks(12);
+    assert.equal(o._pendingExecCount || 0, 0, "settled execs release pending count back to zero");
+    assert.equal(o._pendingTraceExecs || 0, 0, "settled trace execs release trace count back to zero");
+    assert.equal(o._pendingQuotaExecs || 0, 0, "settled quota execs release quota count back to zero");
+  } finally {
+    while (resolvers.length) resolvers.shift()();
+    Date.now = realNow;
     o.close();
   }
 });

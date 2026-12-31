@@ -12,6 +12,9 @@ import {
 
 const GATEWAYS_STORAGE_KEY = "routing.gateways";
 const AGENT_MENU_FRESH_MS = 15000;
+const MAX_HUNG_EXECS = 3;
+const MAX_HUNG_LOOP_EXECS = 3;
+const MAX_PENDING_GUARDED_EXECS = 4;
 
 /**
  * Deterministic signature of a route snapshot's public fields. Key order is
@@ -58,6 +61,50 @@ export const gatewayMethods = {
     return `${appHome()}/mods/routing/.gw-auth-${safe}.curl`;
   },
 
+  /**
+   * Best-effort POSIX permission hardening for plaintext credential artifacts.
+   * Herdr's host `writeTextFile` API accepts only `(path, text, expected)` with
+   * no mode argument and offers no unlink/chmod binding, so on non-Windows
+   * platforms we invoke `chmod` via `exec` best-effort: `data/routing` gets
+   * `0700`, and `.gw-auth-*.curl`, `config.json`, and `config.json.bak` get
+   * `0600`. Windows, `herdr-app check`, demo mode, and hosts/sandboxes that
+   * reject `chmod` degrade gracefully without failing config or auth writes.
+   * @param {string} filePath
+   * @param {{ dirPath?: string | null }} [opts]
+   * @returns {Promise<boolean>}
+   */
+  async _hardenCredentialPerms(filePath, { dirPath = null } = {}) {
+    if (this._closed || this.demo || checking?.()) return false;
+    if (typeof this.isWindows === "function" && this.isWindows()) return false;
+    if (this._chmodUnavailable) return false;
+    const targets = [];
+    if (dirPath && !this._hardenedDirs?.has(dirPath)) {
+      targets.push(["0700", String(dirPath)]);
+    }
+    if (filePath) {
+      targets.push(["0600", String(filePath)]);
+    }
+    if (!targets.length) return false;
+    let allOk = true;
+    for (const [mode, target] of targets) {
+      try {
+        const r = await exec("chmod", [mode, "--", target], { timeout: 3000 });
+        if (r?.code === 0) {
+          if (mode === "0700" && dirPath) {
+            if (!this._hardenedDirs) this._hardenedDirs = new Set();
+            this._hardenedDirs.add(dirPath);
+          }
+        } else {
+          allOk = false;
+        }
+      } catch (_) {
+        this._chmodUnavailable = true;
+        return false;
+      }
+    }
+    return allOk;
+  },
+
   _enqueueCurlAuthWipe(paths, { allowClosed = false } = {}) {
     if (!paths.length) return Promise.resolve(true);
     if (!this._curlAuthWrittenByFile) this._curlAuthWrittenByFile = new Map();
@@ -77,6 +124,7 @@ export const gatewayMethods = {
           }
           if (snap.status === "error") break;
           try {
+            // Host API has no unlink binding; overwrite in place with empty text.
             await writeTextFile(authPath, "", snap.raw);
             this._curlAuthWrittenByFile.set(authPath, "");
             wiped = true;
@@ -170,11 +218,15 @@ export const gatewayMethods = {
         const snap = await this._readRawFileSnapshot(authPath);
         if (snap.status === "error") return false;
         if (snap.status === "ok" && snap.raw === nextText) {
+          await this._hardenCredentialPerms(authPath, { dirPath: `${appHome()}/data/routing` });
           this._curlAuthWrittenByFile.set(authPath, key);
           return true;
         }
         try {
+          // NOTE: writeTextFile has no mode parameter, so a brief umask window
+          // exists on initial file creation before chmod 0700/0600 completes.
           await writeTextFile(authPath, nextText, snap.raw);
+          await this._hardenCredentialPerms(authPath, { dirPath: `${appHome()}/data/routing` });
           this._curlAuthWrittenByFile.set(authPath, key);
           return true;
         } catch (_) {
@@ -201,13 +253,24 @@ export const gatewayMethods = {
    * pin a polling loop forever. Mirrors loadHcMachines(): when the host has no
    * timer.after, the original promise is returned unchanged for compatibility.
    * The timer is canceled as soon as the promise settles, so no timer leaks.
+   * Optionally accepts a cancel callback or `{ onTimeout, cancel, abortController }`
+   * so timeouts can trigger cancellation/abort signals on callers that support them.
    * @param {any} cx
    * @param {Promise<any>} promise
    * @param {number} ms
    * @param {string} label
+   * @param {((err: Error) => void) | { onTimeout?: (err: Error) => void, cancel?: (err: Error) => void, abortController?: { abort?: () => void }, controller?: { abort?: () => void } }} [cancelOrOpts]
    */
-  raceWithTimeout(cx, promise, ms, label) {
+  raceWithTimeout(cx, promise, ms, label, cancelOrOpts) {
     const timerCx = cx || this._asyncCx;
+    const onTimeout = typeof cancelOrOpts === "function"
+      ? cancelOrOpts
+      : (typeof cancelOrOpts?.onTimeout === "function"
+        ? cancelOrOpts.onTimeout
+        : (typeof cancelOrOpts?.cancel === "function" ? cancelOrOpts.cancel : null));
+    const abortCtrl = (cancelOrOpts && typeof cancelOrOpts === "object")
+      ? (cancelOrOpts.abortController || cancelOrOpts.controller || null)
+      : null;
     // Collect candidate timer objects in priority order, deduped, and call
     // .after on each one's own object: selecting the function from one cx but
     // invoking it with another cx's timer as `this` can call .after with a
@@ -234,6 +297,8 @@ export const gatewayMethods = {
             settled = true;
             const e = new Error(`${label} timed out after ${ms}ms`);
             e.timedOut = true;
+            try { abortCtrl?.abort?.(); } catch (_) {}
+            try { onTimeout?.(e); } catch (_) {}
             reject(e);
           });
         } catch (_) {
@@ -263,6 +328,61 @@ export const gatewayMethods = {
     // cost an extra microtask hop (poll backoff timing is load-bearing).
     raced.then(release, release);
     return raced;
+  },
+
+  _isExecCircuitOpen(bucket = "other") {
+    if ((this._hungExecCount || 0) >= MAX_HUNG_EXECS) return true;
+    if ((this._pendingExecCount || 0) >= MAX_PENDING_GUARDED_EXECS) return true;
+    if (bucket === "trace") return (this._pendingTraceExecs || 0) >= MAX_HUNG_LOOP_EXECS;
+    if (bucket === "quota") return (this._pendingQuotaExecs || 0) >= MAX_HUNG_LOOP_EXECS;
+    if (bucket === "all") {
+      return (this._pendingTraceExecs || 0) >= MAX_HUNG_LOOP_EXECS
+        && (this._pendingQuotaExecs || 0) >= MAX_HUNG_LOOP_EXECS;
+    }
+    return false;
+  },
+
+  _runGuardedExec(cx, cmd, args, execOpts, raceMs, label, bucket = "other", { useRace = true } = {}) {
+    if (this._isExecCircuitOpen(bucket)) {
+      const e = new Error(`${label} skipped: hung exec circuit breaker open`);
+      e.execCircuitOpen = true;
+      return Promise.reject(e);
+    }
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    // Only attach AbortSignal when the host exec explicitly opts in, preserving
+    // compatibility with strict host option schemas that reject unknown keys.
+    const callOpts = (controller?.signal && this._execAcceptsSignal)
+      ? { ...(execOpts || {}), signal: controller.signal }
+      : execOpts;
+    this._pendingExecCount = (this._pendingExecCount || 0) + 1;
+    if (bucket === "trace") this._pendingTraceExecs = (this._pendingTraceExecs || 0) + 1;
+    else if (bucket === "quota") this._pendingQuotaExecs = (this._pendingQuotaExecs || 0) + 1;
+    let didTimeout = false;
+    let released = false;
+    let rawPromise;
+    try {
+      rawPromise = Promise.resolve(exec(cmd, args, callOpts));
+    } catch (syncErr) {
+      rawPromise = Promise.reject(syncErr);
+    }
+    const release = () => {
+      if (released) return;
+      released = true;
+      this._pendingExecCount = Math.max(0, (this._pendingExecCount || 1) - 1);
+      if (bucket === "trace") this._pendingTraceExecs = Math.max(0, (this._pendingTraceExecs || 1) - 1);
+      else if (bucket === "quota") this._pendingQuotaExecs = Math.max(0, (this._pendingQuotaExecs || 1) - 1);
+      if (didTimeout) this._hungExecCount = Math.max(0, (this._hungExecCount || 1) - 1);
+    };
+    rawPromise.then(release, release);
+    if (!useRace) return rawPromise;
+    return this.raceWithTimeout(cx, rawPromise, raceMs, label, {
+      abortController: controller,
+      onTimeout: () => {
+        if (released || didTimeout) return;
+        didTimeout = true;
+        this._hungExecCount = (this._hungExecCount || 0) + 1;
+      },
+    });
   },
 
   cliControlState() {
@@ -1402,11 +1522,15 @@ export const gatewayMethods = {
       || (myPollEpoch != null && myPollEpoch !== this.pollEpoch);
     if (isStale()) return false;
     const snapUrl = `${startBaseUrl}/v1/magpie/route-events/snapshot`;
-    const sr = await this.raceWithTimeout(cx, exec(
+    const sr = await this._runGuardedExec(
+      cx,
       "curl",
-      ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
+      ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--connect-timeout", "5", "--max-time", "10", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", snapUrl],
       execOpts,
-    ), 20000, "route snapshot poll");
+      20000,
+      "route snapshot poll",
+      fromPoll ? "trace" : "other",
+    );
     if (myPollEpoch != null && !this._closed && myPollEpoch === this.pollEpoch) this.markPollActivity();
     if (isStale()) return false;
     const snapData = parseCurlJsonResponse(sr);
@@ -1474,11 +1598,15 @@ export const gatewayMethods = {
           let useRouteEvents = Boolean(this.traceRestricted);
           if (!useRouteEvents) {
             const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}${this.loaded ? "&wait=1" : ""}`;
-            const r = await this.raceWithTimeout(cx, exec(
+            const r = await this._runGuardedExec(
+              cx,
               "curl",
-              ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+              ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--connect-timeout", "10", "--max-time", "35", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
               traceExecOpts,
-            ), 45000, "trace poll");
+              45000,
+              "trace poll",
+              "trace",
+            );
             if (this._closed || myPollEpoch !== this.pollEpoch) return;
             this.markPollActivity();
             if (startEpoch !== this.targetEpoch || sentGen !== this.traceGen) continue;
@@ -1518,6 +1646,14 @@ export const gatewayMethods = {
           // If polling was paused while a long-poll request was in flight,
           // park immediately without counting that interruption as a trace fault.
           if (!this.wantsTracePolling()) continue;
+          // Circuit breaker open: wait for hung host execs to settle without
+          // launching discovery curls or piling up more processes.
+          if (e?.execCircuitOpen) {
+            await this.sleepWithWaiters(cx, 4000, this._backoffWaiters);
+            if (this._closed || myPollEpoch !== this.pollEpoch) return;
+            this.markPollActivity();
+            continue;
+          }
           this.failCount = (this.failCount || 0) + 1;
           if (this.failCount >= 3 && this.failCount % 3 === 0 && !this.explicitBaseUrl && !this.configError) {
             const moved = await this.discoverGateway({
@@ -1615,11 +1751,15 @@ export const gatewayMethods = {
         let useRouteEvents = Boolean(this.traceRestricted);
         if (!useRouteEvents) {
           const url = `${startBaseUrl}/v1/magpie/trace?after=${sentAfter}`;
-          const r = await this.raceWithTimeout(cx, exec(
+          const r = await this._runGuardedExec(
+            cx,
             "curl",
-            ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--connect-timeout", "5", "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
             startExecOpts,
-          ), 25000, "refreshAll trace"); // race 25s > execOpts 20s > curl --max-time 15s
+            25000,
+            "refreshAll trace",
+            "trace",
+          ); // race 25s > execOpts 20s > curl --max-time 15s
           if (this._closed || startEpoch !== this.targetEpoch || sentGen !== this.traceGen) return;
           try {
             const d = parseCurlJsonResponse(r);
@@ -2240,15 +2380,33 @@ export const gatewayMethods = {
           if (!allowOverwriteCorrupt) {
             return false;
           }
-          const bakSnap = await this._readRawFileSnapshot(bakPath);
-          if (this._closed) return false;
-          if (bakSnap.status !== "error" && snap.raw !== null) {
-            await writeTextFile(bakPath, snap.raw, bakSnap.raw).catch(() => {});
+          if (snap.raw !== null) {
+            const bakSnap = await this._readRawFileSnapshot(bakPath);
+            if (this._closed) return false;
+            if (bakSnap.status === "error") {
+              try { console?.error?.("[routing] aborting config overwrite: failed to read backup snapshot", bakPath); } catch (_) {}
+              return false;
+            }
+            try {
+              // Preserve the original corrupt config before overwriting; never
+              // swallow backup errors or destroy the only recoverable copy.
+              await writeTextFile(bakPath, snap.raw, bakSnap.raw);
+              await this._hardenCredentialPerms(bakPath);
+            } catch (bakErr) {
+              try {
+                const msg = this.masked
+                  ? redactDiagnosticText(bakErr?.message ?? bakErr, [nonLoopbackGatewayHost(this.effectiveGatewayBaseUrl?.() || this.baseUrl), this.remote], this.gatewayApiKey || null)
+                  : (bakErr?.message ?? bakErr);
+                console?.error?.("[routing] aborting config overwrite: failed to back up corrupt config.json", msg);
+              } catch (_) {}
+              return false;
+            }
           }
           if (this._closed) return false;
         }
         const nextJson = this._serializeGatewaysPayload(baseObj);
         if (snap.raw === nextJson) {
+          await this._hardenCredentialPerms(cfgPath);
           this._diskConfigWriteSeq = (this._diskConfigWriteSeq || 0) + 1;
           this._diskConfigCorrupt = false;
           this._gatewaysHydrated = true;
@@ -2256,7 +2414,10 @@ export const gatewayMethods = {
           return true;
         }
         try {
+          // NOTE: writeTextFile has no mode parameter; tighten config.json to
+          // 0600 best-effort immediately after write (apiKey may be present).
           await writeTextFile(cfgPath, nextJson, snap.raw);
+          await this._hardenCredentialPerms(cfgPath);
           this._diskConfigWriteSeq = (this._diskConfigWriteSeq || 0) + 1;
           this._diskConfigCorrupt = false;
           this._gatewaysHydrated = true;
@@ -2911,10 +3072,16 @@ export const gatewayMethods = {
       const maybeAuth = this.prepareCurlAuthArgs(startApiKey, startGwId);
       const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
       if (this._closed || startEpoch !== this.targetEpoch) return null;
-      const r = await exec(
+      const connTimeout = String(Math.max(1, Math.min(Number(maxTime) || 4, 5)));
+      const r = await this._runGuardedExec(
+        this._asyncCx,
         "curl",
-        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--max-time", String(maxTime), "--", url],
+        ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--connect-timeout", connTimeout, "--max-time", String(maxTime), "--", url],
         startExecOpts,
+        Math.max(Number(timeout) || 5000, (Number(maxTime) || 4) * 1000 + 2000),
+        "curl json",
+        "other",
+        { useRace: false },
       );
       if (this._closed || startEpoch !== this.targetEpoch || r?.code !== 0 || !r?.stdout) return null;
       return JSON.parse(String(r.stdout));
@@ -3694,11 +3861,15 @@ export const gatewayMethods = {
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const url = `${startBaseUrl}/v1/magpie/concurrency`;
-        const r = await this.raceWithTimeout(cx, exec(
+        const r = await this._runGuardedExec(
+          cx,
           "curl",
-          ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--max-time", "5", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          ["-g", "--proto", "=http,https", "--proto-redir", "=http,https", "-sS", ...authArgs, "--connect-timeout", "3", "--max-time", "5", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
           startExecOpts,
-        ), 10000, "concurrency fetch");
+          10000,
+          "concurrency fetch",
+          "other",
+        );
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const d = parseCurlJsonResponse(r);
         this._concurrencyAt = Date.now();

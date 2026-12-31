@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import {
-  loadMod, storage, offlineExec, realExec, fakeRelease, packTree, treeFiles, treeVersion, oldInstall,
+  loadMod, storage, offline, offlineExec, realExec, fakeRelease, packTree, treeFiles, treeVersion, oldInstall,
   releasedMods, stubHerdrApp, sha256, tmpdir, find, texts, hover, MAIN, REPO, ROOT,
   TAR, POSIX_BASH, withPosixPath,
 } from "./harness.mjs";
@@ -129,10 +129,10 @@ test("a repository with no release yet offers nothing", async () => {
 
 // an install at `from`, whose mod is `source` (default: this checkout's), with
 // `dir` standing in for GitHub and `latest` as its newest release
-async function installAt(from, { source, files, dir, latest, home: homeOverride }) {
+async function installAt(from, { source, files, dir, latest, home: homeOverride, env }) {
   const home = homeOverride || tmpdir("home");
   const r = oldInstall(home, from);
-  const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest }) });
+  const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest, env }) });
   const o = m.make({ configReady: true });
   await o.readModVersion();
   o.announceVersion(); // the first frame: remembers which version this is
@@ -277,7 +277,7 @@ test("a queued install waits for the background release check", async (t) => {
       const readFiles = () => files.map((file) => fs.readFileSync(path.join(r, file)));
       const before = readFiles();
       const release = Promise.withResolvers();
-      const exec = offlineExec({ dir });
+      const exec = offlineExec({ dir, env: { ...process.env, PATH: stubHerdrApp().PATH } });
       let checks = 0;
       const m = await loadMod({
         home,
@@ -353,7 +353,7 @@ test("refused: the release has no archive to download", async () => {
 
 test("an archive from before VERSION was shipped still records its version", async () => {
   const { "mods/routing/VERSION": _gone, ...files } = good;
-  const t = await installAt("0.0.1", { dir: fakeRelease("9.9.9", files), latest: "9.9.9" });
+  const t = await installAt("0.0.1", { dir: fakeRelease("9.9.9", files), latest: "9.9.9", env: { ...process.env, PATH: stubHerdrApp().PATH } });
   await t.o.updateMod(t.m.cx);
   assert.equal(t.o.updateError, "");
   assert.equal(fs.readFileSync(path.join(t.r, "VERSION"), "utf8").trim(), "9.9.9");
@@ -763,12 +763,13 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
     "a bare $null never reaches ReplaceFileW's backup parameter");
   assert.ok(/\[IO\.File\]::Move\(\$Src, \$Dst\)/.test(script), "with an atomic Move when nothing is there yet");
   assert.ok(/for \(\$try = 0; \$try -lt 3; \$try\+\+\)/.test(script), "Move-AtomicFile retries transient lock errors 3 times");
-  const swapTabs = script.indexOf("Move-AtomicFile $TmpTabs $DstTabs");
-  const swapMain = script.indexOf("Move-AtomicFile $TmpMain $DstMain");
-  const swapVer = script.indexOf("Move-AtomicFile $TmpVer $DstVer");
-  assert.ok(swapTabs >= 0 && swapMain > swapTabs && swapVer > swapMain,
-    "tabs-routing main.js, routing main.js, and routing VERSION are swapped atomically in order (VERSION last)");
+  const swapTabs = script.indexOf("Move-Item -LiteralPath $StgT -Destination $DstTabsDir");
+  const swapMain = script.indexOf("Move-Item -LiteralPath $StgR -Destination $DstRoutingDir");
+  const markOk = script.indexOf("$UpdateOk = $true");
+  assert.ok(swapTabs >= 0 && swapMain > swapTabs && markOk > swapMain,
+    "tabs-routing and routing staged dirs are swapped atomically in order before marking UpdateOk");
   assert.ok(script.includes("mods\\routing\\.VERSION.new"), "finally cleans up leftover staged .VERSION.new");
+  assert.ok(script.includes("catch {") && script.includes("$PrevR") && script.includes("$PrevT"), "catch block rolls back swapped dirs on failure");
   // curl and tar are native commands that never raise: the failure branch of
   // each must read the exit code right where the command ran, not somewhere
   // downstream of it
@@ -779,8 +780,8 @@ test("on Windows the updater is the PowerShell one, checksummed and atomic", asy
   assert.ok(/& \$Tar xzf [^\n]*\n\s+if \(\$LASTEXITCODE -ne 0\) \{ \[Console\]::Error\.WriteLine\('could not unpack the release'\); exit 1 \}/.test(script),
     "tar's exit code is checked immediately after unpacking");
   // the overlay never installs a config.json, whatever the archive carries
-  assert.ok(/Copy-Tree \(Join-Path \$X 'mods\\routing'\) \(Join-Path \$H 'mods\\routing'\) @\('config\.json'\)/.test(script),
-    "the mods\\routing overlay filters config.json out through Copy-Tree");
+  assert.ok(/Copy-Tree \(Join-Path \$X 'mods\\routing'\) \$StgR @\('config\.json'\)/.test(script),
+    "the mods\\routing staging copy filters config.json out through Copy-Tree");
   // deep trees are copied file by file: Copy-Item -Recurse re-nests a deep
   // destination under itself (mods\routing\icons\icons) and trips MAX_PATH on
   // PowerShell 5.1
@@ -1458,7 +1459,8 @@ test("P0-4: Unix updater strips rogue config.json from archive and protects user
     "mods/tabs-routing/main.js": "// tabs\n",
     "layouts/Magpie.json": "{}\n",
   });
-  const m1 = await loadMod({ home: home1, exec: offlineExec({ dir: dir1, latest: "9.9.9" }) });
+  const stubEnv = { ...process.env, PATH: stubHerdrApp().PATH };
+  const m1 = await loadMod({ home: home1, exec: offlineExec({ dir: dir1, latest: "9.9.9", env: stubEnv }) });
   const o1 = m1.make({ configReady: true });
   await o1.readModVersion();
   await o1.updateMod(m1.cx);
@@ -1472,7 +1474,7 @@ test("P0-4: Unix updater strips rogue config.json from archive and protects user
   const home2 = tmpdir("home");
   const r2 = oldInstall(home2, "0.0.1");
   fs.rmSync(path.join(r2, "config.json"));
-  const m2 = await loadMod({ home: home2, exec: offlineExec({ dir: dir1, latest: "9.9.9" }) });
+  const m2 = await loadMod({ home: home2, exec: offlineExec({ dir: dir1, latest: "9.9.9", env: stubEnv }) });
   const o2 = m2.make({ configReady: true });
   await o2.readModVersion();
   await o2.updateMod(m2.cx);
@@ -1553,15 +1555,18 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
   assert.equal(winPs.includes("'bak'") || winPs.includes("minHerdrVersion"), false, "Windows updater omits bak and minHerdrVersion");
   assert.ok(winPs.includes(".Trim() -split"), "Windows updater trims leading/trailing whitespace before splitting sha256");
 
-  // Delayed atomic VERSION swap ordering in Unix updater & install.sh, plus uppercase sha256 normalization & signal traps.
-  assert.ok(sh.includes('trap \'rm -rf "$T"; rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new" "$H/layouts/.Magpie.json.new"\' EXIT'),
-    "Unix updater cleans temp dir and staged .new files on EXIT");
+  // Staged atomic directory swap with rollback trap in Unix updater, plus uppercase sha256 normalization & signal traps.
+  assert.ok(sh.includes("cleanup_update()") && sh.includes("trap cleanup_update EXIT")
+    && sh.includes('rm -rf "$T" "$STG_R" "$STG_T" "$PREV_R" "$PREV_T"')
+    && sh.includes('rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new" "$H/layouts/.Magpie.json.new"'),
+    "Unix updater cleans temp dir, staging/prev dirs, and staged .new files on EXIT with rollback");
   assert.ok(sh.includes("trap 'exit 130' INT") && sh.includes("trap 'exit 143' TERM"),
     "Unix updater ends on INT and TERM (the EXIT trap then cleans) instead of carrying on");
   assert.ok(sh.includes("tr 'A-F' 'a-f'"), "Unix updater normalizes uppercase sha256 digests");
-  assert.ok(sh.indexOf('mv -f "$H/mods/routing/.VERSION.new" "$H/mods/routing/VERSION"')
-    > sh.indexOf('mv -f "$H/mods/routing/.main.js.new" "$H/mods/routing/main.js"'),
-    "Unix updater swaps VERSION atomically after routing main.js");
+  assert.ok(sh.indexOf('mv "$STG_R" "$H/mods/routing"')
+    > sh.indexOf('mv "$STG_T" "$H/mods/tabs-routing"')
+    && sh.indexOf('UPDATE_OK=1') > sh.indexOf('mv "$STG_R" "$H/mods/routing"'),
+    "Unix updater swaps routing after tabs-routing and flips UPDATE_OK last");
   assert.ok(shSrc.includes("tr 'A-F' 'a-f'"), "install.sh normalizes uppercase sha256 digests");
   assert.ok(shSrc.indexOf('mv -f "$HERDR_HOME/mods/routing/.VERSION.new" "$HERDR_HOME/mods/routing/VERSION"')
     > shSrc.indexOf('mv -f "$HERDR_HOME/mods/routing/.main.js.new" "$HERDR_HOME/mods/routing/main.js"'),
@@ -2195,4 +2200,85 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     "install.ps1 merges and atomically swaps layouts/Magpie.json");
   assert.ok(psInst.includes("foreach ($seg in $parts) { if (Test-DevArtifact $seg)"),
     "install.ps1 checks dev artifacts on every path segment");
+});
+
+test("HERDR-02 regression: Unix and Windows updaters stage, pre-check with herdr-app, back up old dirs, and roll back on failure", async () => {
+  const m = await loadMod({ home: tmpdir("herdr02-src"), exec: offlineExec({ dir: tmpdir("empty"), latest: "9.9.9" }) });
+  const o = m.make({ configReady: true });
+  const sh = o.updateScript("9.9.9");
+  const ps = o.updateScriptWindows("9.9.9");
+
+  // 1. Structural invariants for staging, pre-check, backup and rollback.
+  assert.ok(sh.includes("routing.staging.$$") && sh.includes("tabs-routing.staging.$$"), "Unix updater stages into sibling .staging.$$ dirs");
+  assert.ok(sh.includes("routing.prev.$$") && sh.includes("tabs-routing.prev.$$"), "Unix updater backs up old dirs into .prev.$$");
+  assert.ok(sh.includes('check "$STG_R"') && sh.includes('check "$STG_T"'), "Unix updater pre-checks staged dirs with herdr-app check");
+  assert.ok(sh.includes("cleanup_update") && sh.includes("trap cleanup_update EXIT"), "Unix updater rolls back in EXIT trap");
+  assert.ok(ps.includes("routing.staging.") && ps.includes("tabs-routing.staging."), "Windows updater stages into sibling .staging dirs");
+  assert.ok(ps.includes("routing.prev.") && ps.includes("tabs-routing.prev."), "Windows updater backs up old dirs into .prev");
+  assert.ok(ps.includes("'check'") && ps.includes("$StgR") && ps.includes("$StgT"), "Windows updater pre-checks staged dirs with herdr-app check");
+  assert.ok(ps.includes("catch {") && ps.includes("$PrevR") && ps.includes("$PrevT"), "Windows updater rolls back in catch block");
+
+  // 2. Real Unix execution: herdr-app check failure rejects staged update and leaves old install untouched.
+  const dir = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// NEW_MAIN\n",
+    "mods/routing/utils.js": "// NEW_UTILS\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/tabs-routing/main.js": "// NEW_TABS\n",
+    "mods/tabs-routing/sidebar.js": "// NEW_SIDEBAR\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+  const homeCheckFail = tmpdir("herdr02-checkfail");
+  const rFail = oldInstall(homeCheckFail, "0.0.1", { config: '{"remote":"keep"}' });
+  const tFail = path.join(homeCheckFail, "mods/tabs-routing");
+  fs.mkdirSync(tFail, { recursive: true });
+  fs.writeFileSync(path.join(rFail, "utils.js"), "// OLD_UTILS\n");
+  fs.writeFileSync(path.join(tFail, "main.js"), "// OLD_TABS\n");
+  fs.writeFileSync(path.join(tFail, "sidebar.js"), "// OLD_SIDEBAR\n");
+  const badApp = stubHerdrApp({ exitCode: 1 });
+  const mFail = await loadMod({ home: homeCheckFail });
+  const failScript = offline(mFail.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const resCheckFail = spawnSync("sh", ["-c", failScript], {
+    env: { ...process.env, PATH: badApp.PATH },
+    encoding: "utf8",
+  });
+  assert.notEqual(resCheckFail.status, 0, "herdr-app check failure aborts the update");
+  assert.ok(badApp.calls().some((c) => c.includes("check ") && c.includes("routing.staging.")), "herdr-app check ran on routing staging dir");
+  assert.equal(fs.readFileSync(path.join(rFail, "VERSION"), "utf8").trim(), "0.0.1", "old VERSION preserved after check failure");
+  assert.equal(fs.readFileSync(path.join(rFail, "utils.js"), "utf8"), "// OLD_UTILS\n", "old sibling utils.js preserved after check failure");
+  assert.equal(fs.readFileSync(path.join(rFail, "config.json"), "utf8"), '{"remote":"keep"}', "old config.json preserved after check failure");
+  assert.equal(fs.readFileSync(path.join(tFail, "sidebar.js"), "utf8"), "// OLD_SIDEBAR\n", "old tabs-routing sidebar.js preserved after check failure");
+  assert.deepEqual(
+    fs.readdirSync(path.join(homeCheckFail, "mods")).filter((n) => n.includes(".staging.") || n.includes(".prev.")),
+    [],
+    "no staging or prev backup dirs left behind after check failure",
+  );
+
+  // 3. Real Unix execution: mid-swap failure after tabs-routing swap rolls back BOTH mods completely.
+  const homeSwapFail = tmpdir("herdr02-swapfail");
+  const rSwap = oldInstall(homeSwapFail, "0.0.1", { config: '{"remote":"keep-swap"}' });
+  const tSwap = path.join(homeSwapFail, "mods/tabs-routing");
+  fs.mkdirSync(tSwap, { recursive: true });
+  fs.writeFileSync(path.join(rSwap, "utils.js"), "// OLD_UTILS\n");
+  fs.writeFileSync(path.join(tSwap, "main.js"), "// OLD_TABS\n");
+  fs.writeFileSync(path.join(tSwap, "sidebar.js"), "// OLD_SIDEBAR\n");
+  const okApp = stubHerdrApp({ exitCode: 0 });
+  const mSwap = await loadMod({ home: homeSwapFail });
+  const rawSwapScript = offline(mSwap.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const injectedScript = rawSwapScript.replace("UPDATE_OK=1", "exit 42\nUPDATE_OK=1");
+  assert.notEqual(injectedScript, rawSwapScript, "fault injection point UPDATE_OK=1 found");
+  const resSwapFail = spawnSync("sh", ["-c", injectedScript], {
+    env: { ...process.env, PATH: okApp.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(resSwapFail.status, 42, "injected mid-swap failure exits with fault code");
+  assert.equal(fs.readFileSync(path.join(rSwap, "VERSION"), "utf8").trim(), "0.0.1", "routing VERSION rolled back");
+  assert.equal(fs.readFileSync(path.join(rSwap, "utils.js"), "utf8"), "// OLD_UTILS\n", "routing utils.js rolled back");
+  assert.equal(fs.readFileSync(path.join(rSwap, "config.json"), "utf8"), '{"remote":"keep-swap"}', "routing config.json rolled back");
+  assert.equal(fs.readFileSync(path.join(tSwap, "main.js"), "utf8"), "// OLD_TABS\n", "tabs-routing main.js rolled back");
+  assert.equal(fs.readFileSync(path.join(tSwap, "sidebar.js"), "utf8"), "// OLD_SIDEBAR\n", "tabs-routing sidebar.js rolled back");
+  assert.deepEqual(
+    fs.readdirSync(path.join(homeSwapFail, "mods")).filter((n) => n.includes(".staging.") || n.includes(".prev.")),
+    [],
+    "no staging or prev backup dirs left behind after rollback",
+  );
 });
