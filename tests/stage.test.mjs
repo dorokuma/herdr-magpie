@@ -14658,3 +14658,82 @@ test("HERDR-01 regression: hung curl execs are bounded under repeated 60s watchd
     o.close();
   }
 });
+
+test("HERDR-01 R2 regression: hung exec circuit recovers after cooldown, isolates _curlJson, and resets on switchTarget", async () => {
+  let curlCalls = 0;
+  let settleNext = false;
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd, args = []) => {
+      if (cmd === "curl") {
+        curlCalls += 1;
+        if (settleNext) {
+          return Promise.resolve({ code: 0, stdout: '{"object":"trace","events":[],"seq":0}\n__HERDR_STATUS__:200', stderr: "" });
+        }
+        return new Promise(() => {}); // truly never settles
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    // 1. Hang 3 guarded execs and fire their raceWithTimeout deadlines -> circuit opens.
+    const hung = [
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h1", "other"),
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h2", "other"),
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h3", "other"),
+    ];
+    m.cx.advance(60);
+    for (const p of hung) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("other"), true, "circuit opens after 3 hung timeouts");
+    await assert.rejects(
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "blocked", "other"),
+      (e) => Boolean(e?.execCircuitOpen),
+      "calls are blocked while cooldown is active",
+    );
+
+    // 2. After cooldown expires, one half-open probe is allowed; settling it recovers the panel permanently.
+    fakeNow += 31000;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown allows a half-open probe");
+    settleNext = true;
+    const probeRes = await o._runGuardedExec(m.cx, "curl", [], {}, 50, "probe", "other");
+    assert.equal(probeRes.code, 0, "half-open probe completes cleanly");
+    assert.equal(o._isExecCircuitOpen("other"), false, "successful probe closes the circuit and restores normal execution");
+    assert.equal(o._isExecCircuitOpen("trace"), false, "trace bucket is open again after recovery");
+    assert.equal(o._isExecCircuitOpen("quota"), false, "quota bucket is open again after recovery");
+
+    // 3. Un-raced _curlJson calls do NOT starve trace/quota global guarded pool.
+    settleNext = false;
+    const unraced = [
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+    ];
+    await flushMicrotasks(8);
+    assert.equal(o._isExecCircuitOpen("trace"), false, "hung _curlJson calls must not starve trace polling");
+    assert.equal(o._isExecCircuitOpen("quota"), false, "hung _curlJson calls must not starve quota polling");
+    void unraced;
+
+    // 4. Open circuit again via 3 timeouts, then switchTarget() resets circuit immediately.
+    const hung2 = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s1", "trace"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s2", "trace"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s3", "trace"),
+    ];
+    m.cx.advance(60);
+    for (const p of hung2) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("trace"), true, "circuit is open before switchTarget");
+    o.switchTarget("http://127.0.0.1:3426", m.cx);
+    assert.equal(o._isExecCircuitOpen("trace"), false, "switchTarget resets hung exec circuit immediately");
+    assert.equal(o._pendingExecCount || 0, 0, "switchTarget resets pending exec count");
+    assert.ok(curlCalls >= 7, "observed multiple real guarded exec dispatches");
+  } finally {
+    Date.now = realNow;
+    o.close();
+  }
+});

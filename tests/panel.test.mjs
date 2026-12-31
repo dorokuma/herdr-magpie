@@ -4857,4 +4857,46 @@ test("HERDR-04 regression: credential files tighten permissions (0700 dir / 0600
   await oWin.prepareCurlAuthArgs("tok-win", "url-win");
   assert.equal(winChmod, 0, "Windows never invokes chmod");
   oWin.close();
+
+  // 3) Hung (never-settling) chmod times out via raceWithTimeout without blocking auth/config chains or permanently disabling chmod
+  let hangChmod = true;
+  let chmodAttempts = 0;
+  const mHang = await loadMod({
+    home: tmpdir("herdr04-hang"),
+    window: () => ({ platform: "linux", visible: true }),
+    ...makeIo(),
+    exec: (cmd) => {
+      if (cmd === "chmod") {
+        chmodAttempts += 1;
+        if (hangChmod) return new Promise(() => {});
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const oHang = mHang.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-hang" });
+  oHang._gatewaysHydrated = true;
+  const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
+  const authP = oHang.prepareCurlAuthArgs("tok-hang", "url-hang");
+  await flush();
+  mHang.cx.advance(3600);
+  await flush();
+  mHang.cx.advance(3600);
+  const authArgsHang = await authP;
+  assert.deepEqual(authArgsHang, ["-K", oHang._curlAuthFilePath("url-hang")], "hung chmod times out and lets prepareCurlAuthArgs complete");
+  assert.equal(Boolean(oHang._chmodUnavailable), false, "chmod timeout does not permanently disable future hardening");
+
+  const saveP = oHang.persistGatewaysConfig({ allowOverwriteCorrupt: false });
+  await flush();
+  mHang.cx.advance(3600);
+  assert.equal(await saveP, true, "hung chmod does not block persistGatewaysConfig");
+
+  hangChmod = false;
+  const attemptsBefore = chmodAttempts;
+  const okAfter = await oHang._hardenCredentialPerms(oHang._curlAuthFilePath("url-hang"), {
+    dirPath: pathMod.join(mHang.env.home, "data/routing"),
+  });
+  assert.equal(okAfter, true, "chmod hardening recovers after transient timeout");
+  assert.ok(chmodAttempts > attemptsBefore, "subsequent chmod call is still attempted");
+  oHang.close();
 });

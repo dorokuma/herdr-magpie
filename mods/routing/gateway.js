@@ -15,6 +15,11 @@ const AGENT_MENU_FRESH_MS = 15000;
 const MAX_HUNG_EXECS = 3;
 const MAX_HUNG_LOOP_EXECS = 3;
 const MAX_PENDING_GUARDED_EXECS = 4;
+const MAX_PENDING_UNRACED_EXECS = 4;
+const HUNG_CIRCUIT_COOLDOWN_MS = 30000;
+const MAX_HUNG_CIRCUIT_COOLDOWN_MS = 300000;
+const STALE_PENDING_COOLDOWN_MS = 10 * 60 * 1000;
+const CHMOD_RACE_TIMEOUT_MS = 3500;
 
 /**
  * Deterministic signature of a route snapshot's public fields. Key order is
@@ -88,7 +93,11 @@ export const gatewayMethods = {
     let allOk = true;
     for (const [mode, target] of targets) {
       try {
-        const r = await exec("chmod", [mode, "--", target], { timeout: 3000 });
+        const p = Promise.resolve(exec("chmod", [mode, "--", target], { timeout: 3000 }));
+        p.catch(() => {});
+        const r = typeof this.raceWithTimeout === "function"
+          ? await this.raceWithTimeout(this._asyncCx, p, CHMOD_RACE_TIMEOUT_MS, "chmod credential permissions")
+          : await p;
         if (r?.code === 0) {
           if (mode === "0700" && dirPath) {
             if (!this._hardenedDirs) this._hardenedDirs = new Set();
@@ -97,8 +106,12 @@ export const gatewayMethods = {
         } else {
           allOk = false;
         }
-      } catch (_) {
-        this._chmodUnavailable = true;
+      } catch (e) {
+        const errObj = /** @type {any} */ (e);
+        const msg = String(errObj?.message ?? errObj ?? "");
+        if (errObj?.code === "ENOENT" || /\bcommand not found\b|\bnot recognized\b|\bexecutable file not found\b/i.test(msg)) {
+          this._chmodUnavailable = true;
+        }
         return false;
       }
     }
@@ -330,7 +343,46 @@ export const gatewayMethods = {
     return raced;
   },
 
-  _isExecCircuitOpen(bucket = "other") {
+  _resetExecCircuit() {
+    this._execCircuitEpoch = (this._execCircuitEpoch || 0) + 1;
+    this._guardedExecs = new Set();
+    this._unracedExecs = new Set();
+    this._pendingExecCount = 0;
+    this._pendingTraceExecs = 0;
+    this._pendingQuotaExecs = 0;
+    this._hungExecCount = 0;
+    this._pendingUnracedExecs = 0;
+    this._circuitCooldownUntil = 0;
+    this._circuitBackoffLevel = 0;
+    this._circuitHalfOpenInFlight = false;
+    this._unracedCooldownUntil = 0;
+    this._unracedHalfOpenInFlight = false;
+  },
+
+  _syncExecCircuitCounters() {
+    let pending = 0;
+    let trace = 0;
+    let quota = 0;
+    let hung = 0;
+    let oldest = 0;
+    if (this._guardedExecs) {
+      for (const entry of this._guardedExecs) {
+        pending += 1;
+        if (entry.bucket === "trace") trace += 1;
+        else if (entry.bucket === "quota") quota += 1;
+        if (entry.timedOutAt > 0) hung += 1;
+        if (!oldest || entry.startedAt < oldest) oldest = entry.startedAt;
+      }
+    }
+    this._pendingExecCount = pending;
+    this._pendingTraceExecs = trace;
+    this._pendingQuotaExecs = quota;
+    this._hungExecCount = hung;
+    this._oldestPendingExecAt = oldest;
+    this._pendingUnracedExecs = this._unracedExecs ? this._unracedExecs.size : 0;
+  },
+
+  _isExecCircuitLocked(bucket = "other") {
     if ((this._hungExecCount || 0) >= MAX_HUNG_EXECS) return true;
     if ((this._pendingExecCount || 0) >= MAX_PENDING_GUARDED_EXECS) return true;
     if (bucket === "trace") return (this._pendingTraceExecs || 0) >= MAX_HUNG_LOOP_EXECS;
@@ -342,21 +394,64 @@ export const gatewayMethods = {
     return false;
   },
 
+  _canStartHalfOpenExec(now = Date.now()) {
+    if (this._circuitHalfOpenInFlight) return false;
+    if ((this._circuitCooldownUntil || 0) > 0 && now >= this._circuitCooldownUntil) return true;
+    if ((this._pendingExecCount || 0) >= MAX_PENDING_GUARDED_EXECS
+      && (this._oldestPendingExecAt || 0) > 0
+      && now - this._oldestPendingExecAt >= STALE_PENDING_COOLDOWN_MS) {
+      return true;
+    }
+    return false;
+  },
+
+  _isExecCircuitOpen(bucket = "other") {
+    const now = Date.now();
+    if (bucket === "unraced") {
+      const n = this._unracedExecs ? this._unracedExecs.size : (this._pendingUnracedExecs || 0);
+      if (n < MAX_PENDING_UNRACED_EXECS) return false;
+      if (this._unracedHalfOpenInFlight) return true;
+      let oldest = 0;
+      if (this._unracedExecs) {
+        for (const e of this._unracedExecs) {
+          if (!oldest || e.startedAt < oldest) oldest = e.startedAt;
+        }
+      }
+      return !(oldest > 0 && now - oldest >= STALE_PENDING_COOLDOWN_MS);
+    }
+    if (!this._isExecCircuitLocked(bucket)) return false;
+    return !this._canStartHalfOpenExec(now);
+  },
+
   _runGuardedExec(cx, cmd, args, execOpts, raceMs, label, bucket = "other", { useRace = true } = {}) {
-    if (this._isExecCircuitOpen(bucket)) {
+    const poolBucket = useRace ? bucket : "unraced";
+    if (this._isExecCircuitOpen(poolBucket)) {
       const e = new Error(`${label} skipped: hung exec circuit breaker open`);
       e.execCircuitOpen = true;
       return Promise.reject(e);
     }
+    const now = Date.now();
+    const epoch = this._execCircuitEpoch || 0;
+    const isHalfOpen = useRace
+      ? this._isExecCircuitLocked(bucket)
+      : ((this._unracedExecs ? this._unracedExecs.size : 0) >= MAX_PENDING_UNRACED_EXECS);
+    const entry = { bucket, startedAt: now, timedOutAt: 0, epoch, halfOpen: isHalfOpen, retired: false };
+    if (useRace) {
+      if (!this._guardedExecs) this._guardedExecs = new Set();
+      this._guardedExecs.add(entry);
+      if (isHalfOpen) this._circuitHalfOpenInFlight = true;
+    } else {
+      if (!this._unracedExecs) this._unracedExecs = new Set();
+      this._unracedExecs.add(entry);
+      if (isHalfOpen) this._unracedHalfOpenInFlight = true;
+    }
+    this._syncExecCircuitCounters();
     const controller = typeof AbortController === "function" ? new AbortController() : null;
     // Only attach AbortSignal when the host exec explicitly opts in, preserving
     // compatibility with strict host option schemas that reject unknown keys.
     const callOpts = (controller?.signal && this._execAcceptsSignal)
       ? { ...(execOpts || {}), signal: controller.signal }
       : execOpts;
-    this._pendingExecCount = (this._pendingExecCount || 0) + 1;
-    if (bucket === "trace") this._pendingTraceExecs = (this._pendingTraceExecs || 0) + 1;
-    else if (bucket === "quota") this._pendingQuotaExecs = (this._pendingQuotaExecs || 0) + 1;
     let didTimeout = false;
     let released = false;
     let rawPromise;
@@ -368,19 +463,62 @@ export const gatewayMethods = {
     const release = () => {
       if (released) return;
       released = true;
-      this._pendingExecCount = Math.max(0, (this._pendingExecCount || 1) - 1);
-      if (bucket === "trace") this._pendingTraceExecs = Math.max(0, (this._pendingTraceExecs || 1) - 1);
-      else if (bucket === "quota") this._pendingQuotaExecs = Math.max(0, (this._pendingQuotaExecs || 1) - 1);
-      if (didTimeout) this._hungExecCount = Math.max(0, (this._hungExecCount || 1) - 1);
+      if ((this._execCircuitEpoch || 0) !== epoch) return;
+      if (useRace) {
+        this._guardedExecs?.delete(entry);
+        if (isHalfOpen) {
+          this._circuitHalfOpenInFlight = false;
+          if (!didTimeout) {
+            this._circuitBackoffLevel = 0;
+            this._circuitCooldownUntil = 0;
+            const staleCutoff = Date.now() - STALE_PENDING_COOLDOWN_MS;
+            for (const old of [...(this._guardedExecs || [])]) {
+              if (old.timedOutAt > 0 || old.startedAt <= staleCutoff) {
+                this._guardedExecs.delete(old);
+              }
+            }
+          }
+        }
+      } else {
+        this._unracedExecs?.delete(entry);
+        if (isHalfOpen) {
+          this._unracedHalfOpenInFlight = false;
+          const staleCutoff = Date.now() - STALE_PENDING_COOLDOWN_MS;
+          for (const old of [...(this._unracedExecs || [])]) {
+            if (old.startedAt <= staleCutoff) this._unracedExecs.delete(old);
+          }
+        }
+      }
+      this._syncExecCircuitCounters();
     };
     rawPromise.then(release, release);
     if (!useRace) return rawPromise;
     return this.raceWithTimeout(cx, rawPromise, raceMs, label, {
       abortController: controller,
       onTimeout: () => {
-        if (released || didTimeout) return;
+        if (released || didTimeout || (this._execCircuitEpoch || 0) !== epoch) return;
         didTimeout = true;
-        this._hungExecCount = (this._hungExecCount || 0) + 1;
+        const ts = Date.now();
+        entry.timedOutAt = ts;
+        if (isHalfOpen) {
+          this._circuitHalfOpenInFlight = false;
+          this._circuitBackoffLevel = Math.min((this._circuitBackoffLevel || 0) + 1, 4);
+          const delay = Math.min(HUNG_CIRCUIT_COOLDOWN_MS * (2 ** this._circuitBackoffLevel), MAX_HUNG_CIRCUIT_COOLDOWN_MS);
+          this._circuitCooldownUntil = ts + delay;
+          // Retire the oldest prior timed-out entry so hung count stays bounded.
+          for (const old of this._guardedExecs || []) {
+            if (old !== entry && old.timedOutAt > 0) {
+              this._guardedExecs.delete(old);
+              break;
+            }
+          }
+        }
+        this._syncExecCircuitCounters();
+        if ((this._hungExecCount || 0) >= MAX_HUNG_EXECS && !isHalfOpen) {
+          if (!this._circuitCooldownUntil || this._circuitCooldownUntil < ts) {
+            this._circuitCooldownUntil = ts + HUNG_CIRCUIT_COOLDOWN_MS;
+          }
+        }
       },
     });
   },
@@ -676,6 +814,7 @@ export const gatewayMethods = {
     }
     if (cfg?.demo) {
       this.demo = true;
+      this._resetExecCircuit?.();
       // Demo adoption brings its own display defaults from the moment it is
       // recognized: a remembered Shown preference must not unmask the demo
       // until a parsed fixture says otherwise.
@@ -940,6 +1079,7 @@ export const gatewayMethods = {
   switchTarget(nextBaseUrl, cx = null, opts = {}) {
     const { preserveGatewayMenu = false, prevGwId = null } = opts;
     this._pendingDeleteGatewayId = null;
+    this._resetExecCircuit?.();
     this.baseUrl = nextBaseUrl;
     this.targetEpoch += 1;
     this.traceGen += 1;
@@ -2812,6 +2952,7 @@ export const gatewayMethods = {
             this.configError = false;
             this._diskConfigCorrupt = false;
             this.demo = true;
+            this._resetExecCircuit?.();
             // Same demo-entry default as initTarget: the fixture decides the
             // mask once it parses, never the remembered preference.
             this.masked = true;

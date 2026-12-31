@@ -327,10 +327,19 @@ export default class Routing extends View {
     this._curlAuthWrittenByFile = new Map();
     this._curlAuthPending = 0;
     this._curlAuthChain = null;
+    this._execCircuitEpoch = 0;
+    this._guardedExecs = new Set();
+    this._unracedExecs = new Set();
     this._pendingExecCount = 0;
     this._pendingTraceExecs = 0;
     this._pendingQuotaExecs = 0;
     this._hungExecCount = 0;
+    this._pendingUnracedExecs = 0;
+    this._oldestPendingExecAt = 0;
+    this._circuitCooldownUntil = 0;
+    this._circuitBackoffLevel = 0;
+    this._circuitHalfOpenInFlight = false;
+    this._unracedHalfOpenInFlight = false;
     this._hardenedDirs = new Set();
     this._chmodUnavailable = false;
     this._concurrency = null;
@@ -871,6 +880,7 @@ export default class Routing extends View {
         })()
       : null;
     this._closed = true;
+    this._resetExecCircuit?.();
     this._quotaActionSeq = (this._quotaActionSeq || 0) + 1;
     this._profileActionSeq = (this._profileActionSeq || 0) + 1;
     this._profilesFetchSeq = (this._profilesFetchSeq || 0) + 1;

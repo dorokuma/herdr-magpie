@@ -1108,7 +1108,7 @@ test("release notes fetch cleans markdown, skips drafts/prereleases, keeps 2 ver
 
   assert.equal(exec.calls.length, 1, "one releases API fetch on hover");
   assert.deepEqual(exec.calls[0], [
-    "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "--", `https://api.github.com/repos/${REPO}/releases?per_page=10`,
+    "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "5", "--max-time", "10", "--", `https://api.github.com/repos/${REPO}/releases?per_page=10`,
   ], "uses minimal curl flags without -H headers");
   assert.ok(!exec.calls[0].includes("-H") && !exec.calls[0].includes("--header"), "never passes custom headers");
 
@@ -1557,9 +1557,11 @@ test("install.ps1 and updater.js support --no-switch, prune stale js in both mod
 
   // Staged atomic directory swap with rollback trap in Unix updater, plus uppercase sha256 normalization & signal traps.
   assert.ok(sh.includes("cleanup_update()") && sh.includes("trap cleanup_update EXIT")
-    && sh.includes('rm -rf "$T" "$STG_R" "$STG_T" "$PREV_R" "$PREV_T"')
+    && sh.includes('rm -rf "$T" "$STG_R" "$STG_T"')
+    && sh.includes('if [ "$KEEP_PREV_R" != "1" ] && { [ "$UPDATE_OK" = "1" ] || [ ! -d "$PREV_R" ]; }; then')
+    && sh.includes('if [ "$KEEP_PREV_T" != "1" ] && { [ "$UPDATE_OK" = "1" ] || [ ! -d "$PREV_T" ]; }; then')
     && sh.includes('rm -f "$H/mods/tabs-routing/.main.js.new" "$H/mods/routing/.main.js.new" "$H/mods/routing/.VERSION.new" "$H/layouts/.Magpie.json.new"'),
-    "Unix updater cleans temp dir, staging/prev dirs, and staged .new files on EXIT with rollback");
+    "Unix updater cleans temp/staging/.new files on EXIT and only removes prev backups after success or confirmed restore");
   assert.ok(sh.includes("trap 'exit 130' INT") && sh.includes("trap 'exit 143' TERM"),
     "Unix updater ends on INT and TERM (the EXIT trap then cleans) instead of carrying on");
   assert.ok(sh.includes("tr 'A-F' 'a-f'"), "Unix updater normalizes uppercase sha256 digests");
@@ -1610,8 +1612,8 @@ test("pack 4 hardening: installers and updaters lock HTTPS curl with --, quote W
     "install.ps1 locks curl to HTTPS for HTTPS release bases");
   assert.ok(ps1.includes("'--' \"$ReleaseBase/latest\"") && ps1.includes("'--' $Url"),
     "install.ps1 terminates curl options with '--' before URLs");
-  assert.ok(shUpd.includes('curl -fsSL --proto =https --proto-redir =https --max-time "$1" -o "$2" -- "$3"'),
-    "Unix updater pins HTTPS and passes -- before URL");
+  assert.ok(shUpd.includes('curl -fsSL --proto =https --proto-redir =https --connect-timeout 10 --max-time "$1" -o "$2" -- "$3"'),
+    "Unix updater pins HTTPS and passes --connect-timeout and -- before URL");
   assert.ok(psUpd.includes("& $Curl -fsSL --proto =https --proto-redir =https --max-time $Timeout -o \"$Out\" '--' $Url"),
     "Windows updater pins HTTPS and passes '--' before URL");
 
@@ -1626,7 +1628,7 @@ test("pack 4 hardening: installers and updaters lock HTTPS curl with --, quote W
   });
   await mLatest.make({ configReady: true }).latestRelease();
   assert.deepEqual(latestCalls[0], [
-    "curl", "-fsSLI", "--proto", "=https", "--proto-redir", "=https", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", "--",
+    "curl", "-fsSLI", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "5", "--max-time", "10", "-o", "/dev/null", "-w", "%{url_effective}", "--",
     `https://github.com/${REPO}/releases/latest`,
   ]);
 
@@ -1846,7 +1848,8 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
 
   // 2. End-to-end POSIX update preserves loupe injections, overwrites static assets, and stays idempotent on repeat update
   const dir = packTree();
-  const t = await installAt("0.0.1", { dir, latest: V });
+  const stubEnv = { ...process.env, PATH: stubHerdrApp().PATH };
+  const t = await installAt("0.0.1", { dir, latest: V, env: stubEnv });
   fs.mkdirSync(path.join(t.home, "layouts"), { recursive: true });
   fs.writeFileSync(path.join(t.home, "layouts/Magpie.json"), JSON.stringify(oldInjected, null, 2) + "\n");
   fs.writeFileSync(path.join(t.home, "layouts/Magpie.png"), "old-png-bytes");
@@ -1876,7 +1879,7 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
   assert.deepEqual(diskAfter2, diskAfter1, "repeated POSIX updates are idempotent");
 
   // 3. Corrupt existing Magpie.json is backed up to .corrupt.<ts>.bak and replaced cleanly with release layout
-  const tCorrupt = await installAt("0.0.1", { dir, latest: V });
+  const tCorrupt = await installAt("0.0.1", { dir, latest: V, env: stubEnv });
   fs.mkdirSync(path.join(tCorrupt.home, "layouts"), { recursive: true });
   fs.writeFileSync(path.join(tCorrupt.home, "layouts/Magpie.json"), "{broken json\n");
   await tCorrupt.o.updateMod(tCorrupt.m.cx);
@@ -1892,7 +1895,7 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
   );
 
   // 4. Missing target Magpie.json writes fresh release layout without creating backups
-  const tMissing = await installAt("0.0.1", { dir, latest: V });
+  const tMissing = await installAt("0.0.1", { dir, latest: V, env: stubEnv });
   await tMissing.o.updateMod(tMissing.m.cx);
   assert.equal(tMissing.o.updateError, "", "update writes release layout when target missing");
   assert.deepEqual(
@@ -1948,11 +1951,12 @@ test("updater merges layouts/Magpie.json to preserve third-party injections, han
     const noPyBin = tmpdir("nopy-bin");
     for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl"]) {
       const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
-      const srcBin = (which.stdout || "").trim();
+      const srcBin = tool === "node" ? process.execPath : (which.stdout || "").trim();
       if (srcBin && fs.existsSync(srcBin)) {
         try { fs.symlinkSync(srcBin, path.join(noPyBin, tool)); } catch (_) {}
       }
     }
+    fs.writeFileSync(path.join(noPyBin, "herdr-app"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     noPyPath = noPyBin;
   }
   try {
@@ -2068,11 +2072,12 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     const stubBin = tmpdir("badpy-bin");
     for (const tool of ["sh", "bash", "node", "mktemp", "awk", "tr", "cut", "sha256sum", "shasum", "tar", "cat", "cp", "mv", "rm", "mkdir", "basename", "date", "sleep", "gzip", "curl", "uname"]) {
       const which = spawnSync("sh", ["-c", `command -v ${tool}`], { encoding: "utf8" });
-      const srcBin = (which.stdout || "").trim();
+      const srcBin = tool === "node" ? process.execPath : (which.stdout || "").trim();
       if (srcBin && fs.existsSync(srcBin)) {
         try { fs.symlinkSync(srcBin, path.join(stubBin, tool)); } catch (_) {}
       }
     }
+    fs.writeFileSync(path.join(stubBin, "herdr-app"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const badPy = path.join(stubBin, "python3");
     fs.writeFileSync(badPy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     const dir = packTree();
@@ -2112,8 +2117,9 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     const homeInst = tmpdir("installsh-upgrade-home");
     fs.mkdirSync(path.join(homeInst, "layouts"), { recursive: true });
     fs.writeFileSync(path.join(homeInst, "layouts/Magpie.json"), JSON.stringify(injected, null, 2) + "\n");
+    const instStubEnv = { ...process.env, PATH: stubHerdrApp().PATH, HERDR_APP_HOME: homeInst };
     const resInst = spawnSync("bash", [path.join(cloneDir, "install.sh"), "--no-switch"], {
-      env: { ...process.env, HERDR_APP_HOME: homeInst },
+      env: instStubEnv,
       encoding: "utf8",
     });
     assert.equal(resInst.status, 0, resInst.stderr || resInst.stdout);
@@ -2128,7 +2134,7 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     fs.mkdirSync(path.join(homeCorrupt, "layouts"), { recursive: true });
     fs.writeFileSync(path.join(homeCorrupt, "layouts/Magpie.json"), "{broken json\n");
     const resCorrupt = spawnSync("bash", [path.join(cloneDir, "install.sh"), "--no-switch"], {
-      env: { ...process.env, HERDR_APP_HOME: homeCorrupt },
+      env: { ...process.env, PATH: stubHerdrApp().PATH, HERDR_APP_HOME: homeCorrupt },
       encoding: "utf8",
     });
     assert.equal(resCorrupt.status, 0, resCorrupt.stderr || resCorrupt.stdout);
@@ -2281,4 +2287,132 @@ test("HERDR-02 regression: Unix and Windows updaters stage, pre-check with herdr
     [],
     "no staging or prev backup dirs left behind after rollback",
   );
+});
+
+test("HERDR-02 R2 regression: config re-sync on swap, TERM right after mv old prev, backup preservation on rollback failure, and herdr-app check fail-open", async () => {
+  const dir = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// NEW_MAIN\n",
+    "mods/routing/utils.js": "// NEW_UTILS\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/tabs-routing/main.js": "// NEW_TABS\n",
+    "mods/tabs-routing/sidebar.js": "// NEW_SIDEBAR\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+
+  // 1. Re-sync latest config.json written after staging copy and before directory swap (without overwriting release VERSION)
+  const homeResync = tmpdir("herdr02-resync");
+  const rResync = oldInstall(homeResync, "0.0.1", { config: '{"remote":"old-A"}' });
+  const tResync = path.join(homeResync, "mods/tabs-routing");
+  fs.mkdirSync(tResync, { recursive: true });
+  fs.writeFileSync(path.join(tResync, "main.js"), "// OLD_TABS\n");
+  const okApp = stubHerdrApp({ exitCode: 0 });
+  const mResync = await loadMod({ home: homeResync });
+  const rawResync = offline(mResync.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const resyncMarker = 'mv "$H/mods/routing" "$PREV_R"';
+  assert.ok(rawResync.includes(resyncMarker), "swap marker found in Unix updateScript");
+  // Simulate concurrent config.json save B occurring right after staging copy and before moving live dir to PREV_R
+  const resyncInjected = rawResync.replace(
+    resyncMarker,
+    () => `printf '%s' '{"remote":"new-B"}' > "$H/mods/routing/config.json"\n  ${resyncMarker}`,
+  );
+  const resResync = spawnSync("sh", ["-c", resyncInjected], {
+    env: { ...process.env, PATH: okApp.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(resResync.status, 0, resResync.stderr || resResync.stdout);
+  assert.equal(
+    fs.readFileSync(path.join(rResync, "config.json"), "utf8"),
+    '{"remote":"new-B"}',
+    "live config.json keeps concurrent write B saved between staging and swap",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(rResync, "VERSION"), "utf8").trim(),
+    "9.9.9",
+    "re-sync does not overwrite release VERSION with old VERSION",
+  );
+
+  // 2. TERM immediately after mv "$H/mods/routing" "$PREV_R" (no waiting for post-mv flags) rolls back both mods
+  const homeTerm = tmpdir("herdr02-term");
+  const rTerm = oldInstall(homeTerm, "0.0.1", { config: '{"remote":"keep-term"}' });
+  const tTerm = path.join(homeTerm, "mods/tabs-routing");
+  fs.mkdirSync(tTerm, { recursive: true });
+  fs.writeFileSync(path.join(tTerm, "main.js"), "// OLD_TABS\n");
+  const mTerm = await loadMod({ home: homeTerm });
+  const rawTerm = offline(mTerm.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const termInjected = rawTerm.replace(
+    resyncMarker,
+    () => `${resyncMarker}\n  kill -TERM $$`,
+  );
+  const resTerm = spawnSync("sh", ["-c", termInjected], {
+    env: { ...process.env, PATH: okApp.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(resTerm.status, 143, "TERM right after mv old prev exits 143 via trap");
+  assert.equal(fs.readFileSync(path.join(rTerm, "VERSION"), "utf8").trim(), "0.0.1", "routing VERSION rolled back after immediate TERM");
+  assert.equal(fs.readFileSync(path.join(rTerm, "config.json"), "utf8"), '{"remote":"keep-term"}', "routing config.json rolled back after immediate TERM");
+  assert.equal(fs.readFileSync(path.join(tTerm, "main.js"), "utf8"), "// OLD_TABS\n", "tabs-routing rolled back after immediate TERM");
+
+  // 3. Rollback failure preserves $PREV_R backup with config.json and reports backup path on stderr
+  const homeKeep = tmpdir("herdr02-keepbak");
+  const rKeep = oldInstall(homeKeep, "0.0.1", { config: '{"remote":"keep-backup"}' });
+  const tKeep = path.join(homeKeep, "mods/tabs-routing");
+  fs.mkdirSync(tKeep, { recursive: true });
+  fs.writeFileSync(path.join(tKeep, "main.js"), "// OLD_TABS\n");
+  const realMv = (spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).stdout || "").trim() || "mv";
+  const mvBin = tmpdir("mv-fail-bin");
+  fs.writeFileSync(path.join(mvBin, "mv"), `#!/bin/sh
+case "$1:$2" in
+  *routing.prev.*:*mods/routing) echo "simulated rollback mv failure" >&2; exit 1 ;;
+esac
+exec '${realMv}' "$@"
+`, { mode: 0o755 });
+  const mKeep = await loadMod({ home: homeKeep });
+  const rawKeep = offline(mKeep.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const keepInjected = rawKeep.replace("UPDATE_OK=1", "exit 42\nUPDATE_OK=1");
+  const resKeep = spawnSync("sh", ["-c", keepInjected], {
+    env: { ...process.env, PATH: `${mvBin}${path.delimiter}${okApp.PATH}` },
+    encoding: "utf8",
+  });
+  assert.equal(resKeep.status, 42, "script exits with original fault code");
+  const prevDirs = fs.readdirSync(path.join(homeKeep, "mods")).filter((n) => n.startsWith("routing.prev."));
+  assert.equal(prevDirs.length, 1, "routing.prev backup directory is preserved when rollback mv fails");
+  const preservedCfg = path.join(homeKeep, "mods", prevDirs[0], "config.json");
+  assert.equal(fs.readFileSync(preservedCfg, "utf8"), '{"remote":"keep-backup"}', "preserved backup still contains config.json");
+  assert.ok(resKeep.stderr.includes(prevDirs[0]), `stderr reports preserved backup path (got: ${resKeep.stderr})`);
+
+  // 4. herdr-app check panic (exit 101) warns and fails open; HM_SKIP_HERDR_CHECK=1 skips check entirely
+  const homePanic = tmpdir("herdr02-panic");
+  const rPanic = oldInstall(homePanic, "0.0.1", { config: '{"remote":"keep-panic"}' });
+  fs.mkdirSync(path.join(homePanic, "mods/tabs-routing"), { recursive: true });
+  const panicApp = stubHerdrApp({ exitCode: 101 });
+  const mPanic = await loadMod({ home: homePanic });
+  const panicScript = offline(mPanic.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const resPanic = spawnSync("sh", ["-c", panicScript], {
+    env: { ...process.env, PATH: panicApp.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(resPanic.status, 0, `exit 101 panic fails open (stderr: ${resPanic.stderr})`);
+  assert.match(resPanic.stderr, /warning:.*herdr-app check.*101/, "stderr warns about exit 101 pre-check failure");
+  assert.equal(fs.readFileSync(path.join(rPanic, "VERSION"), "utf8").trim(), "9.9.9", "update completed after exit 101 fail-open");
+
+  const homeSkip = tmpdir("herdr02-skip");
+  const rSkip = oldInstall(homeSkip, "0.0.1", { config: '{"remote":"keep-skip"}' });
+  fs.mkdirSync(path.join(homeSkip, "mods/tabs-routing"), { recursive: true });
+  const badAppSkip = stubHerdrApp({ exitCode: 1 });
+  const mSkip = await loadMod({ home: homeSkip });
+  const skipScript = offline(mSkip.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const resSkip = spawnSync("sh", ["-c", skipScript], {
+    env: { ...process.env, PATH: badAppSkip.PATH, HM_SKIP_HERDR_CHECK: "1" },
+    encoding: "utf8",
+  });
+  assert.equal(resSkip.status, 0, `HM_SKIP_HERDR_CHECK=1 skips failing check (stderr: ${resSkip.stderr})`);
+  assert.equal(badAppSkip.calls().length, 0, "herdr-app check is not invoked when HM_SKIP_HERDR_CHECK=1");
+  assert.equal(fs.readFileSync(path.join(rSkip, "VERSION"), "utf8").trim(), "9.9.9", "update completed with HM_SKIP_HERDR_CHECK=1");
+
+  // 5. Structural assertions for Windows parity (config re-sync, backup preservation, HM_SKIP_HERDR_CHECK, exit 1 vs panic)
+  const ps = mPanic.make({ configReady: true }).updateScriptWindows("9.9.9");
+  assert.ok(ps.includes("HM_SKIP_HERDR_CHECK"), "Windows updater supports HM_SKIP_HERDR_CHECK");
+  assert.ok(ps.includes("$proc.ExitCode -eq 1"), "Windows updater aborts only on exit code 1");
+  assert.ok(ps.includes("Sync-UserFiles $PrevR $StgR"), "Windows updater re-syncs user files from $PrevR into $StgR before final swap");
+  assert.ok(ps.includes("backup preserved at $prev") && ps.includes("$KeepPrevR"), "Windows updater preserves backup and warns when rollback fails");
 });
