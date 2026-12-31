@@ -14737,3 +14737,122 @@ test("HERDR-01 R2 regression: hung exec circuit recovers after cooldown, isolate
     o.close();
   }
 });
+
+test("HERDR-01 R3 regression: active cooldown gates all buckets, non-zero/reject half-open extends backoff, and unraced half-open does not self-deadlock", async () => {
+  let mode = "hang";
+  let unracedCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd) => {
+      if (cmd === "curl") {
+        if (mode === "unraced-hang") {
+          unracedCalls += 1;
+          return new Promise(() => {});
+        }
+        if (mode === "exit7") {
+          return Promise.resolve({ code: 7, stdout: "", stderr: "curl: (7) Failed to connect" });
+        }
+        if (mode === "reject") {
+          return Promise.reject(new Error("exec bridge failed"));
+        }
+        if (mode === "ok") {
+          return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        }
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    // 1. Cooldown mandatory gate (reviewer #1): after a half-open timeout, even if hung/pending counts
+    //    drop below threshold, active cooldown still blocks "trace" and "all" buckets.
+    const h = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c1", "other"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c2", "other"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c3", "other"),
+    ];
+    m.cx.advance(60);
+    for (const p of h) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("other"), true);
+
+    fakeNow += 31000;
+    assert.equal(o._isExecCircuitOpen("other"), false, "first cooldown allows half-open probe");
+    const hpTimeout = o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-timeout", "other");
+    m.cx.advance(60);
+    await assert.rejects(hpTimeout, /timed out/);
+    assert.equal(o._circuitBackoffLevel, 1, "half-open timeout increments backoff level");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "cooldown is active after half-open timeout");
+
+    // Simulate one old entry retiring so counts fall below MAX_HUNG_EXECS / MAX_PENDING_GUARDED_EXECS.
+    const oneEntry = o._guardedExecs.values().next().value;
+    o._guardedExecs.delete(oneEntry);
+    o._syncExecCircuitCounters();
+    assert.ok(o._hungExecCount < 3, "hung count is below threshold");
+    assert.equal(o._isExecCircuitOpen("trace"), true, "active cooldown must keep trace bucket closed");
+    assert.equal(o._isExecCircuitOpen("all"), true, "active cooldown must keep all bucket closed");
+    // Restore entry count back to 3 timed-out entries for next sub-checks.
+    o._guardedExecs.add(oneEntry);
+    o._syncExecCircuitCounters();
+
+    // 2. Half-open probe returning { code: 7 } must NOT reset backoff/hung entries (oracle S-2).
+    fakeNow = o._circuitCooldownUntil + 1;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown expired for exit7 probe");
+    mode = "exit7";
+    const r7 = await o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-exit7", "other");
+    assert.equal(r7.code, 7);
+    assert.equal(o._circuitBackoffLevel, 2, "exit 7 half-open must increment backoff level instead of resetting");
+    assert.equal(o._hungExecCount, 3, "exit 7 half-open must not clear historical hung entries");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "exit 7 half-open must extend cooldown");
+    assert.equal(o._isExecCircuitOpen("trace"), true, "circuit remains open after exit 7 half-open");
+
+    // 3. Half-open probe rejecting must NOT reset backoff/hung entries (oracle S-2).
+    fakeNow = o._circuitCooldownUntil + 1;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown expired for reject probe");
+    mode = "reject";
+    await assert.rejects(o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-reject", "other"), /exec bridge failed/);
+    assert.equal(o._circuitBackoffLevel, 3, "rejected half-open must increment backoff level instead of resetting");
+    assert.equal(o._hungExecCount, 3, "rejected half-open must not clear historical hung entries");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "rejected half-open must extend cooldown");
+    assert.equal(o._isExecCircuitOpen("other"), true, "circuit remains open after rejected half-open");
+
+    // 4. Unraced (_curlJson) half-open self-deadlock protection (oracle supplement).
+    o._resetExecCircuit();
+    mode = "unraced-hang";
+    unracedCalls = 0;
+    const u4 = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u1", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u2", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u3", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u4", "other", { useRace: false }),
+    ];
+    void u4;
+    await flushMicrotasks(4);
+    assert.equal(unracedCalls, 4, "4 unraced calls dispatched");
+    assert.equal(o._isExecCircuitOpen("unraced"), true, "5th unraced call blocked before stale cooldown");
+
+    // After 10m stale cooldown, 5th half-open call dispatches and also hangs forever.
+    fakeNow += 10 * 60 * 1000 + 1000;
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "10m allows 5th unraced half-open");
+    const u5 = o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u5", "other", { useRace: false });
+    void u5;
+    await flushMicrotasks(4);
+    assert.equal(unracedCalls, 5, "5th unraced half-open dispatched");
+    assert.equal(o._isExecCircuitOpen("unraced"), true, "6th blocked while 5th probe is still within window");
+
+    // Advance past 30s probe window + 60s exponential backoff -> 6th half-open must be allowed (no permanent self-deadlock).
+    fakeNow += 30000 + 60000 + 1000;
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "unraced half-open must recover after timeout+backoff cooldown");
+    mode = "ok";
+    const u6 = await o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u6", "other", { useRace: false });
+    assert.equal(u6.code, 0, "6th unraced half-open succeeds");
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "unraced pool healthy after successful half-open");
+  } finally {
+    Date.now = realNow;
+    o.close();
+  }
+});

@@ -339,7 +339,10 @@ export default class Routing extends View {
     this._circuitCooldownUntil = 0;
     this._circuitBackoffLevel = 0;
     this._circuitHalfOpenInFlight = false;
+    this._unracedCooldownUntil = 0;
+    this._unracedBackoffLevel = 0;
     this._unracedHalfOpenInFlight = false;
+    this._unracedHalfOpenStartedAt = 0;
     this._hardenedDirs = new Set();
     this._chmodUnavailable = false;
     this._concurrency = null;

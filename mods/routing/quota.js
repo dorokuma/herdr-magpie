@@ -1186,6 +1186,9 @@ export const quotaMethods = {
         } else if (quotasChanged || iconsChanged || plansChanged || !silent) {
           this._stageDirtyOnShow = true;
         }
+      } catch (err) {
+        if (this._closed && /** @type {any} */ (err)?.aborted) return;
+        throw err;
       } finally {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaInFlight = null;

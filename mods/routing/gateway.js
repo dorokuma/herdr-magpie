@@ -302,7 +302,9 @@ export const gatewayMethods = {
     if (!candidates.length) return promise;
     let handle = null;
     let settled = false;
+    let rejectTimeout = null;
     const timedOut = new Promise((_, reject) => {
+      rejectTimeout = reject;
       for (const ownerTimer of candidates) {
         try {
           handle = ownerTimer.after(ms, () => {
@@ -328,13 +330,24 @@ export const gatewayMethods = {
       return promise;
     }
     const raced = Promise.race([promise, timedOut]);
-    // Remember the live handle so close() can cancel a deadline that would
-    // otherwise stay armed for up to its full duration after the panel closed.
+    // Remember the live handle wrapper so close() can cancel and reject a pending
+    // deadline instead of leaving Promise.race hanging forever on serialized chains.
     const liveHandles = this._raceHandles || (this._raceHandles = new Set());
-    liveHandles.add(handle);
+    const raceHandle = {
+      cancel() {
+        try { handle?.cancel?.(); } catch (_) {}
+        if (settled) return;
+        settled = true;
+        const e = new Error(`${label} aborted`);
+        e.aborted = true;
+        try { abortCtrl?.abort?.(); } catch (_) {}
+        rejectTimeout?.(e);
+      },
+    };
+    liveHandles.add(raceHandle);
     const release = () => {
       settled = true;
-      liveHandles.delete(handle);
+      liveHandles.delete(raceHandle);
       try { handle?.cancel?.(); } catch (_) {}
     };
     // Cancel via then() rather than finally(): a settled fast promise must not
@@ -356,7 +369,9 @@ export const gatewayMethods = {
     this._circuitBackoffLevel = 0;
     this._circuitHalfOpenInFlight = false;
     this._unracedCooldownUntil = 0;
+    this._unracedBackoffLevel = 0;
     this._unracedHalfOpenInFlight = false;
+    this._unracedHalfOpenStartedAt = 0;
   },
 
   _syncExecCircuitCounters() {
@@ -382,7 +397,8 @@ export const gatewayMethods = {
     this._pendingUnracedExecs = this._unracedExecs ? this._unracedExecs.size : 0;
   },
 
-  _isExecCircuitLocked(bucket = "other") {
+  _isExecCircuitLocked(bucket = "other", now = Date.now()) {
+    if ((this._circuitCooldownUntil || 0) > now) return true;
     if ((this._hungExecCount || 0) >= MAX_HUNG_EXECS) return true;
     if ((this._pendingExecCount || 0) >= MAX_PENDING_GUARDED_EXECS) return true;
     if (bucket === "trace") return (this._pendingTraceExecs || 0) >= MAX_HUNG_LOOP_EXECS;
@@ -408,9 +424,34 @@ export const gatewayMethods = {
   _isExecCircuitOpen(bucket = "other") {
     const now = Date.now();
     if (bucket === "unraced") {
+      if (this._unracedHalfOpenInFlight) {
+        const startedAt = this._unracedHalfOpenStartedAt || 0;
+        if (startedAt > 0 && now - startedAt >= HUNG_CIRCUIT_COOLDOWN_MS) {
+          this._unracedHalfOpenInFlight = false;
+          this._unracedHalfOpenStartedAt = 0;
+          this._unracedBackoffLevel = Math.min((this._unracedBackoffLevel || 0) + 1, 4);
+          const delay = Math.min(HUNG_CIRCUIT_COOLDOWN_MS * (2 ** this._unracedBackoffLevel), MAX_HUNG_CIRCUIT_COOLDOWN_MS);
+          this._unracedCooldownUntil = startedAt + HUNG_CIRCUIT_COOLDOWN_MS + delay;
+          if (this._unracedExecs) {
+            let oldest = null;
+            for (const e of this._unracedExecs) {
+              if (e.halfOpen && !e.unracedTimedOut) {
+                e.unracedTimedOut = true;
+              } else if (!oldest || e.startedAt < oldest.startedAt) {
+                oldest = e;
+              }
+            }
+            if (oldest) this._unracedExecs.delete(oldest);
+          }
+          this._syncExecCircuitCounters();
+        } else {
+          return true;
+        }
+      }
+      if ((this._unracedCooldownUntil || 0) > now) return true;
       const n = this._unracedExecs ? this._unracedExecs.size : (this._pendingUnracedExecs || 0);
       if (n < MAX_PENDING_UNRACED_EXECS) return false;
-      if (this._unracedHalfOpenInFlight) return true;
+      if ((this._unracedCooldownUntil || 0) > 0 && now >= this._unracedCooldownUntil) return false;
       let oldest = 0;
       if (this._unracedExecs) {
         for (const e of this._unracedExecs) {
@@ -419,7 +460,8 @@ export const gatewayMethods = {
       }
       return !(oldest > 0 && now - oldest >= STALE_PENDING_COOLDOWN_MS);
     }
-    if (!this._isExecCircuitLocked(bucket)) return false;
+    if ((this._circuitCooldownUntil || 0) > now) return true;
+    if (!this._isExecCircuitLocked(bucket, now)) return false;
     return !this._canStartHalfOpenExec(now);
   },
 
@@ -433,9 +475,9 @@ export const gatewayMethods = {
     const now = Date.now();
     const epoch = this._execCircuitEpoch || 0;
     const isHalfOpen = useRace
-      ? this._isExecCircuitLocked(bucket)
+      ? this._isExecCircuitLocked(bucket, now)
       : ((this._unracedExecs ? this._unracedExecs.size : 0) >= MAX_PENDING_UNRACED_EXECS);
-    const entry = { bucket, startedAt: now, timedOutAt: 0, epoch, halfOpen: isHalfOpen, retired: false };
+    const entry = { bucket, startedAt: now, timedOutAt: 0, epoch, halfOpen: isHalfOpen, retired: false, unracedTimedOut: false };
     if (useRace) {
       if (!this._guardedExecs) this._guardedExecs = new Set();
       this._guardedExecs.add(entry);
@@ -443,7 +485,10 @@ export const gatewayMethods = {
     } else {
       if (!this._unracedExecs) this._unracedExecs = new Set();
       this._unracedExecs.add(entry);
-      if (isHalfOpen) this._unracedHalfOpenInFlight = true;
+      if (isHalfOpen) {
+        this._unracedHalfOpenInFlight = true;
+        this._unracedHalfOpenStartedAt = now;
+      }
     }
     this._syncExecCircuitCounters();
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -460,15 +505,16 @@ export const gatewayMethods = {
     } catch (syncErr) {
       rawPromise = Promise.reject(syncErr);
     }
-    const release = () => {
+    const release = (fulfilled, res) => {
       if (released) return;
       released = true;
       if ((this._execCircuitEpoch || 0) !== epoch) return;
+      const ok = fulfilled && (res == null || typeof res !== "object" || !("code" in res) || res.code === 0);
       if (useRace) {
         this._guardedExecs?.delete(entry);
-        if (isHalfOpen) {
+        if (isHalfOpen && !didTimeout) {
           this._circuitHalfOpenInFlight = false;
-          if (!didTimeout) {
+          if (ok) {
             this._circuitBackoffLevel = 0;
             this._circuitCooldownUntil = 0;
             const staleCutoff = Date.now() - STALE_PENDING_COOLDOWN_MS;
@@ -477,21 +523,34 @@ export const gatewayMethods = {
                 this._guardedExecs.delete(old);
               }
             }
+          } else {
+            this._circuitBackoffLevel = Math.min((this._circuitBackoffLevel || 0) + 1, 4);
+            const delay = Math.min(HUNG_CIRCUIT_COOLDOWN_MS * (2 ** this._circuitBackoffLevel), MAX_HUNG_CIRCUIT_COOLDOWN_MS);
+            this._circuitCooldownUntil = Date.now() + delay;
           }
         }
       } else {
         this._unracedExecs?.delete(entry);
-        if (isHalfOpen) {
+        if (isHalfOpen && !entry.unracedTimedOut) {
           this._unracedHalfOpenInFlight = false;
-          const staleCutoff = Date.now() - STALE_PENDING_COOLDOWN_MS;
-          for (const old of [...(this._unracedExecs || [])]) {
-            if (old.startedAt <= staleCutoff) this._unracedExecs.delete(old);
+          this._unracedHalfOpenStartedAt = 0;
+          if (ok) {
+            this._unracedBackoffLevel = 0;
+            this._unracedCooldownUntil = 0;
+            const staleCutoff = Date.now() - STALE_PENDING_COOLDOWN_MS;
+            for (const old of [...(this._unracedExecs || [])]) {
+              if (old.unracedTimedOut || old.startedAt <= staleCutoff) this._unracedExecs.delete(old);
+            }
+          } else {
+            this._unracedBackoffLevel = Math.min((this._unracedBackoffLevel || 0) + 1, 4);
+            const delay = Math.min(HUNG_CIRCUIT_COOLDOWN_MS * (2 ** this._unracedBackoffLevel), MAX_HUNG_CIRCUIT_COOLDOWN_MS);
+            this._unracedCooldownUntil = Date.now() + delay;
           }
         }
       }
       this._syncExecCircuitCounters();
     };
-    rawPromise.then(release, release);
+    rawPromise.then((res) => release(true, res), () => release(false, null));
     if (!useRace) return rawPromise;
     return this.raceWithTimeout(cx, rawPromise, raceMs, label, {
       abortController: controller,

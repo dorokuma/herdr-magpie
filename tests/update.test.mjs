@@ -129,14 +129,25 @@ test("a repository with no release yet offers nothing", async () => {
 
 // an install at `from`, whose mod is `source` (default: this checkout's), with
 // `dir` standing in for GitHub and `latest` as its newest release
-async function installAt(from, { source, files, dir, latest, home: homeOverride, env }) {
+async function installAt(from, { source, files, dir, latest, home: homeOverride, env, useStub = true }) {
   const home = homeOverride || tmpdir("home");
   const r = oldInstall(home, from);
-  const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest, env }) });
+  let effectiveEnv = env;
+  let stub = null;
+  if (useStub && !(env && Object.prototype.hasOwnProperty.call(env, "PATH"))) {
+    stub = stubHerdrApp();
+    effectiveEnv = {
+      ...process.env,
+      ...(env || {}),
+      HOME: (env && Object.prototype.hasOwnProperty.call(env, "HOME")) ? env.HOME : home,
+      PATH: stub.PATH,
+    };
+  }
+  const m = await loadMod({ source, files, home, exec: offlineExec({ dir, latest, env: effectiveEnv }) });
   const o = m.make({ configReady: true });
   await o.readModVersion();
   o.announceVersion(); // the first frame: remembers which version this is
-  return { home, r, m, o };
+  return { home, r, m, o, stub };
 }
 
 function queueCapsuleClick({ o, m: { cx } }) {
@@ -2082,7 +2093,12 @@ test("PR2 layout-merge, failing python3 stub fallthrough, ancestor CJS package.j
     fs.writeFileSync(badPy, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     const dir = packTree();
     const cjsParent = tmpdir("cjs-parent");
-    const tFallback = await installAt("0.0.1", { dir, latest: V, home: path.join(cjsParent, "home") });
+    const tFallback = await installAt("0.0.1", {
+      dir,
+      latest: V,
+      home: path.join(cjsParent, "home"),
+      env: { ...process.env, PATH: stubBin, HOME: path.join(cjsParent, "home") },
+    });
     // Put a CJS package.json above HERDR_APP_HOME to prove temp .mjs copy is required
     fs.writeFileSync(path.join(cjsParent, "package.json"), '{"type":"commonjs"}\n');
     fs.mkdirSync(path.join(tFallback.home, "layouts"), { recursive: true });
@@ -2415,4 +2431,46 @@ exec '${realMv}' "$@"
   assert.ok(ps.includes("$proc.ExitCode -eq 1"), "Windows updater aborts only on exit code 1");
   assert.ok(ps.includes("Sync-UserFiles $PrevR $StgR"), "Windows updater re-syncs user files from $PrevR into $StgR before final swap");
   assert.ok(ps.includes("backup preserved at $prev") && ps.includes("$KeepPrevR"), "Windows updater preserves backup and warns when rollback fails");
+});
+
+test("S-4 regression: sync_user_files recursively merges shared subdirectories without dropping user files", async () => {
+  const dir = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// new routing\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/routing/icons/a.svg": "<svg>new</svg>\n",
+    "mods/tabs-routing/main.js": "// new tabs\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+  const home = tmpdir("s4-merge");
+  const r = oldInstall(home, "0.0.1");
+  const iconsDir = path.join(r, "icons");
+  fs.mkdirSync(iconsDir, { recursive: true });
+  fs.writeFileSync(path.join(iconsDir, "a.svg"), "<svg>old</svg>\n");
+  fs.writeFileSync(path.join(iconsDir, "custom-user.png"), "user-png-bytes");
+
+  const stub = stubHerdrApp();
+  const m = await loadMod({ home });
+  const script = offline(m.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const res = spawnSync("sh", ["-c", script], {
+    env: { ...process.env, HOME: home, PATH: stub.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, `update failed: ${res.stderr}`);
+  assert.equal(fs.readFileSync(path.join(iconsDir, "a.svg"), "utf8"), "<svg>new</svg>\n", "release icon updated to new version");
+  assert.equal(fs.readFileSync(path.join(iconsDir, "custom-user.png"), "utf8"), "user-png-bytes", "user custom file inside shared icons/ preserved");
+
+  // Windows Sync-UserFiles structural parity check
+  const ps = m.make({ configReady: true }).updateScriptWindows("9.9.9");
+  assert.match(ps, /Test-Path -LiteralPath \$relItem -PathType Container/, "Windows Sync-UserFiles checks container type for recursion");
+  assert.match(ps, /Sync-UserFiles \$_\.FullName \$dstItem \$relItem/, "Windows Sync-UserFiles recurses into shared directories");
+});
+
+test("installAt defaults to offline herdr-app PATH stub with isolated HOME", async () => {
+  const dir = packTree();
+  const t = await installAt("0.0.1", { dir, latest: V });
+  await t.o.updateMod(t.m.cx);
+  assert.equal(t.o.updateError, "", "default installAt update succeeds offline");
+  assert.ok(t.stub && typeof t.stub.calls === "function", "installAt exposes default herdr-app stub");
+  const calls = t.stub.calls();
+  assert.ok(calls.some((c) => c.startsWith("check ")), `default installAt invoked stub herdr-app check (got: ${JSON.stringify(calls)})`);
 });

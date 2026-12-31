@@ -4900,3 +4900,55 @@ test("HERDR-04 regression: credential files tighten permissions (0700 dir / 0600
   assert.ok(chmodAttempts > attemptsBefore, "subsequent chmod call is still attempted");
   oHang.close();
 });
+
+test("S-1 regression: close() rejects canceled chmod raceWithTimeout so _curlAuthChain wipes plaintext key immediately", async () => {
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  let chmodStarted = false;
+  let unhandled = null;
+  const onUnhandled = (err) => { unhandled = err; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const m = await loadMod({
+      home: tmpdir("s1-close-race"),
+      window: () => ({ platform: "linux", visible: true }),
+      writeTextFile: async (p, text) => {
+        fsMod.mkdirSync(pathMod.dirname(p), { recursive: true });
+        fsMod.writeFileSync(p, text, "utf8");
+        return null;
+      },
+      exec: (cmd) => {
+        if (cmd === "chmod") {
+          chmodStarted = true;
+          return new Promise(() => {}); // truly never settles
+        }
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      },
+    });
+    const o = m.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-close-race" });
+    o._gatewaysHydrated = true;
+    const authPath = o._curlAuthFilePath("url-close-race");
+    const authVal = "tok-close-race-synthetic";
+    const prepP = o.prepareCurlAuthArgs(authVal, "url-close-race");
+    const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+    await flush();
+    assert.equal(chmodStarted, true, "chmod is in flight before close()");
+    assert.ok(fsMod.readFileSync(authPath, "utf8").includes(authVal), "plaintext key written before chmod finishes");
+
+    // Do NOT advance(3500): close() must cancel and reject the pending race handle immediately.
+    const closeP = o.close();
+    const prepSettled = prepP.catch(() => {});
+    const outcome = await Promise.race([
+      Promise.resolve(closeP).then(() => "settled"),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 250)),
+    ]);
+    await flush();
+    await Promise.race([prepSettled, new Promise((resolve) => setTimeout(resolve, 100))]);
+    assert.equal(outcome, "settled", "close() wipePromise must settle immediately without advancing chmod timer");
+    assert.equal(fsMod.readFileSync(authPath, "utf8"), "", "plaintext .gw-auth-url-close-race.curl must be wiped empty");
+    assert.ok(!fsMod.readFileSync(authPath, "utf8").includes(authVal), "secret key must not remain on disk");
+    assert.equal(unhandled, null, `unexpected unhandledRejection: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
