@@ -105,7 +105,7 @@ Gateway targets save automatically to `~/.config/herdr-app/mods/routing/config.j
 
 - `stageStyle` (optional): `"minimal"` (default), `"stream"`, or `"magpie"`. When set in `config.json`, it overrides the last style chosen in the panel on every startup.
 - `backgroundPolling`: `"all"` (default), `"quota"`, or `"off"` while the panel is hidden. Background polling runs only when the Herdr window is visible and bottom-bar notifications are set to `Alerts` (pausing automatically when switched to `Muted`).
-- `debugPerf` (optional): `true` writes a diagnostics line to `mods/routing/debug-perf.log` every 2 s while the panel is open (default `false`); used to diagnose animation smoothness.
+- `debugPerf` (optional): `true` writes a diagnostics line to `data/routing/debug-perf.log` every 2 s while the panel is open (default `false`); used to diagnose animation smoothness.
 - **Windows UTF-8 note**: Windows PowerShell 5.1 `Set-Content -Encoding UTF8` writes a UTF-8 BOM that breaks JSON parsing. Edit `config.json` in a BOM-free UTF-8 editor, or create a new file with `[IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))`.
 
 ## In-Panel Updates

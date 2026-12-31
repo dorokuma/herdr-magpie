@@ -7289,7 +7289,8 @@ test("debugPerf stays off with zero allocations and flushes opt-in diagnostics f
     o.onIdleHeartbeat(m.cx);
     await flushMicrotasks(20);
     assert.ok(writes.length >= 1, "heartbeat flush writes debug-perf.log");
-    assert.ok(writes.at(-1).p.endsWith("/mods/routing/debug-perf.log"), "log lands under mods/routing");
+    assert.ok(writes.at(-1).p.endsWith("/data/routing/debug-perf.log"), "log lands under data/routing");
+    assert.equal(writes.some((w) => w.p.includes("/mods/routing/debug-perf.log")), false, "log never writes under mods/routing");
     const line = JSON.parse(writes.at(-1).text.trim().split("\n").at(-1));
     for (const key of ["t", "windowMs", "ticks", "tickHz", "tickMsAvg", "tickMsMax", "tickGapMaxMs", "steps", "stepMsAvg", "stepMsMax", "delivered", "animOnly", "animFail", "heartbeats", "timerActive", "timerMs", "sinceTickMs", "active", "visible", "panel", "needsLoop", "stageEnt", "animEnt", "reqEnt", "routes", "unfinished", "oldestAgeMs", "flights", "stops", "lastStop", "tickErr"]) {
       assert.ok(Object.hasOwn(line, key), `perf line carries ${key}`);
@@ -14569,6 +14570,289 @@ test("persisted stage style selects the initial frame interval and same-interval
     assert.equal(o._frameTimer, timerHandle, `same-interval ensureFrameTimer keeps the ${style} timer handle`);
     assert.equal(m.cx.timers.length, timerCount, `same-interval ensureFrameTimer does not rebuild the ${style} timer`);
     assert.equal(frameTimers[0].canceled, false, `same-interval ensureFrameTimer leaves the ${style} timer live`);
+    o.close();
+  }
+});
+
+test("HERDR-01 regression: hung curl execs are bounded under repeated 60s watchdog restarts and raceWithTimeout fires cancel/abort", async () => {
+  const visibleLayout = () => ({ id: "root", children: [{ id: "routing", hidden: false, content: { mod: "routing" } }] });
+  let inflightExecs = 0;
+  let maxInflightExecs = 0;
+  const seenCurlArgs = [];
+  const resolvers = [];
+  const m = await loadMod({
+    home: ROOT,
+    layout: visibleLayout,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd, args = []) => {
+      if (cmd === "curl") {
+        seenCurlArgs.push([...args]);
+        inflightExecs += 1;
+        if (inflightExecs > maxInflightExecs) maxInflightExecs = inflightExecs;
+        return new Promise((resolve) => { resolvers.push(() => { inflightExecs -= 1; resolve({ code: 0, stdout: '{"object":"trace","events":[],"seq":0}\n__HERDR_STATUS__:200', stderr: "" }); }); });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  o._bootPollingRequested = true;
+  o._livePolling = true;
+  o._quotaPolling = true;
+  o._pollCx = m.cx;
+  o._rootCx = m.cx;
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    o._lastPollActivityAt = fakeNow;
+    void o.poll(m.cx);
+    void o.pollQuota(m.cx);
+    await flushMicrotasks(8);
+    assert.ok(inflightExecs >= 1, "initial poll launches hung curl exec");
+
+    // Probe: advance >60s repeatedly and invoke onIdleHeartbeat 6 times while curl never settles.
+    for (let i = 0; i < 6; i++) {
+      fakeNow += 61000;
+      o.onIdleHeartbeat(m.cx);
+      await flushMicrotasks(8);
+    }
+    assert.ok(
+      maxInflightExecs <= 4,
+      `hung curl execs must be capped instead of piling up linearly (got maxInflightExecs=${maxInflightExecs})`,
+    );
+    assert.ok(seenCurlArgs.length > 0, "captured curl invocations");
+    for (const args of seenCurlArgs) {
+      assert.ok(args.includes("--connect-timeout"), `curl args missing --connect-timeout: ${args.join(" ")}`);
+      assert.ok(args.includes("--max-time"), `curl args missing --max-time: ${args.join(" ")}`);
+    }
+
+    // Verify raceWithTimeout invokes cancel callback and AbortController on timeout.
+    let cancelCalls = 0;
+    let aborted = false;
+    const ctrl = typeof AbortController === "function" ? new AbortController() : { abort() { aborted = true; } };
+    if (ctrl.signal) ctrl.signal.addEventListener("abort", () => { aborted = true; });
+    const never = new Promise(() => {});
+    const raceP = o.raceWithTimeout(m.cx, never, 50, "probe cancel", {
+      abortController: ctrl,
+      onTimeout: () => { cancelCalls += 1; },
+    });
+    m.cx.advance(60);
+    await assert.rejects(raceP, /timed out/);
+    assert.equal(cancelCalls, 1, "raceWithTimeout invokes onTimeout cancel callback");
+    assert.equal(aborted, true, "raceWithTimeout aborts AbortController on timeout");
+
+    // Once hung execs finally settle, slots are released and polling can resume.
+    const beforeResumeCalls = seenCurlArgs.length;
+    while (resolvers.length) resolvers.shift()();
+    await flushMicrotasks(12);
+    assert.ok(seenCurlArgs.length > beforeResumeCalls, "polling resumes once hung execs settle and free slots");
+    o.close();
+    while (resolvers.length) resolvers.shift()();
+    await flushMicrotasks(12);
+    assert.equal(o._pendingExecCount || 0, 0, "settled execs release pending count back to zero");
+    assert.equal(o._pendingTraceExecs || 0, 0, "settled trace execs release trace count back to zero");
+    assert.equal(o._pendingQuotaExecs || 0, 0, "settled quota execs release quota count back to zero");
+  } finally {
+    while (resolvers.length) resolvers.shift()();
+    Date.now = realNow;
+    o.close();
+  }
+});
+
+test("HERDR-01 R2 regression: hung exec circuit recovers after cooldown, isolates _curlJson, and resets on switchTarget", async () => {
+  let curlCalls = 0;
+  let settleNext = false;
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd, args = []) => {
+      if (cmd === "curl") {
+        curlCalls += 1;
+        if (settleNext) {
+          return Promise.resolve({ code: 0, stdout: '{"object":"trace","events":[],"seq":0}\n__HERDR_STATUS__:200', stderr: "" });
+        }
+        return new Promise(() => {}); // truly never settles
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    // 1. Hang 3 guarded execs and fire their raceWithTimeout deadlines -> circuit opens.
+    const hung = [
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h1", "other"),
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h2", "other"),
+      o._runGuardedExec(m.cx, "curl", ["--max-time", "5"], {}, 50, "h3", "other"),
+    ];
+    m.cx.advance(60);
+    for (const p of hung) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("other"), true, "circuit opens after 3 hung timeouts");
+    await assert.rejects(
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "blocked", "other"),
+      (e) => Boolean(e?.execCircuitOpen),
+      "calls are blocked while cooldown is active",
+    );
+
+    // 2. After cooldown expires, one half-open probe is allowed; settling it recovers the panel permanently.
+    fakeNow += 31000;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown allows a half-open probe");
+    settleNext = true;
+    const probeRes = await o._runGuardedExec(m.cx, "curl", [], {}, 50, "probe", "other");
+    assert.equal(probeRes.code, 0, "half-open probe completes cleanly");
+    assert.equal(o._isExecCircuitOpen("other"), false, "successful probe closes the circuit and restores normal execution");
+    assert.equal(o._isExecCircuitOpen("trace"), false, "trace bucket is open again after recovery");
+    assert.equal(o._isExecCircuitOpen("quota"), false, "quota bucket is open again after recovery");
+
+    // 3. Un-raced _curlJson calls do NOT starve trace/quota global guarded pool.
+    settleNext = false;
+    const unraced = [
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+      o._curlJson("http://127.0.0.1:3425/v1/models", 4, 5000),
+    ];
+    await flushMicrotasks(8);
+    assert.equal(o._isExecCircuitOpen("trace"), false, "hung _curlJson calls must not starve trace polling");
+    assert.equal(o._isExecCircuitOpen("quota"), false, "hung _curlJson calls must not starve quota polling");
+    void unraced;
+
+    // 4. Open circuit again via 3 timeouts, then switchTarget() resets circuit immediately.
+    const hung2 = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s1", "trace"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s2", "trace"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "s3", "trace"),
+    ];
+    m.cx.advance(60);
+    for (const p of hung2) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("trace"), true, "circuit is open before switchTarget");
+    o.switchTarget("http://127.0.0.1:3426", m.cx);
+    assert.equal(o._isExecCircuitOpen("trace"), false, "switchTarget resets hung exec circuit immediately");
+    assert.equal(o._pendingExecCount || 0, 0, "switchTarget resets pending exec count");
+    assert.ok(curlCalls >= 7, "observed multiple real guarded exec dispatches");
+  } finally {
+    Date.now = realNow;
+    o.close();
+  }
+});
+
+test("HERDR-01 R3 regression: active cooldown gates all buckets, non-zero/reject half-open extends backoff, and unraced half-open does not self-deadlock", async () => {
+  let mode = "hang";
+  let unracedCalls = 0;
+  const m = await loadMod({
+    home: ROOT,
+    window: () => ({ platform: "linux", visible: true }),
+    exec: (cmd) => {
+      if (cmd === "curl") {
+        if (mode === "unraced-hang") {
+          unracedCalls += 1;
+          return new Promise(() => {});
+        }
+        if (mode === "exit7") {
+          return Promise.resolve({ code: 7, stdout: "", stderr: "curl: (7) Failed to connect" });
+        }
+        if (mode === "reject") {
+          return Promise.reject(new Error("exec bridge failed"));
+        }
+        if (mode === "ok") {
+          return Promise.resolve({ code: 0, stdout: "{}", stderr: "" });
+        }
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const o = m.make({ loaded: true, offline: "", baseUrl: "http://127.0.0.1:3425", configReady: true });
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    // 1. Cooldown mandatory gate (reviewer #1): after a half-open timeout, even if hung/pending counts
+    //    drop below threshold, active cooldown still blocks "trace" and "all" buckets.
+    const h = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c1", "other"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c2", "other"),
+      o._runGuardedExec(m.cx, "curl", [], {}, 50, "c3", "other"),
+    ];
+    m.cx.advance(60);
+    for (const p of h) await assert.rejects(p, /timed out/);
+    assert.equal(o._isExecCircuitOpen("other"), true);
+
+    fakeNow += 31000;
+    assert.equal(o._isExecCircuitOpen("other"), false, "first cooldown allows half-open probe");
+    const hpTimeout = o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-timeout", "other");
+    m.cx.advance(60);
+    await assert.rejects(hpTimeout, /timed out/);
+    assert.equal(o._circuitBackoffLevel, 1, "half-open timeout increments backoff level");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "cooldown is active after half-open timeout");
+
+    // Simulate one old entry retiring so counts fall below MAX_HUNG_EXECS / MAX_PENDING_GUARDED_EXECS.
+    const oneEntry = o._guardedExecs.values().next().value;
+    o._guardedExecs.delete(oneEntry);
+    o._syncExecCircuitCounters();
+    assert.ok(o._hungExecCount < 3, "hung count is below threshold");
+    assert.equal(o._isExecCircuitOpen("trace"), true, "active cooldown must keep trace bucket closed");
+    assert.equal(o._isExecCircuitOpen("all"), true, "active cooldown must keep all bucket closed");
+    // Restore entry count back to 3 timed-out entries for next sub-checks.
+    o._guardedExecs.add(oneEntry);
+    o._syncExecCircuitCounters();
+
+    // 2. Half-open probe returning { code: 7 } must NOT reset backoff/hung entries (oracle S-2).
+    fakeNow = o._circuitCooldownUntil + 1;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown expired for exit7 probe");
+    mode = "exit7";
+    const r7 = await o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-exit7", "other");
+    assert.equal(r7.code, 7);
+    assert.equal(o._circuitBackoffLevel, 2, "exit 7 half-open must increment backoff level instead of resetting");
+    assert.equal(o._hungExecCount, 3, "exit 7 half-open must not clear historical hung entries");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "exit 7 half-open must extend cooldown");
+    assert.equal(o._isExecCircuitOpen("trace"), true, "circuit remains open after exit 7 half-open");
+
+    // 3. Half-open probe rejecting must NOT reset backoff/hung entries (oracle S-2).
+    fakeNow = o._circuitCooldownUntil + 1;
+    assert.equal(o._isExecCircuitOpen("other"), false, "cooldown expired for reject probe");
+    mode = "reject";
+    await assert.rejects(o._runGuardedExec(m.cx, "curl", [], {}, 50, "hp-reject", "other"), /exec bridge failed/);
+    assert.equal(o._circuitBackoffLevel, 3, "rejected half-open must increment backoff level instead of resetting");
+    assert.equal(o._hungExecCount, 3, "rejected half-open must not clear historical hung entries");
+    assert.ok(o._circuitCooldownUntil > fakeNow, "rejected half-open must extend cooldown");
+    assert.equal(o._isExecCircuitOpen("other"), true, "circuit remains open after rejected half-open");
+
+    // 4. Unraced (_curlJson) half-open self-deadlock protection (oracle supplement).
+    o._resetExecCircuit();
+    mode = "unraced-hang";
+    unracedCalls = 0;
+    const u4 = [
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u1", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u2", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u3", "other", { useRace: false }),
+      o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u4", "other", { useRace: false }),
+    ];
+    void u4;
+    await flushMicrotasks(4);
+    assert.equal(unracedCalls, 4, "4 unraced calls dispatched");
+    assert.equal(o._isExecCircuitOpen("unraced"), true, "5th unraced call blocked before stale cooldown");
+
+    // After 10m stale cooldown, 5th half-open call dispatches and also hangs forever.
+    fakeNow += 10 * 60 * 1000 + 1000;
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "10m allows 5th unraced half-open");
+    const u5 = o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u5", "other", { useRace: false });
+    void u5;
+    await flushMicrotasks(4);
+    assert.equal(unracedCalls, 5, "5th unraced half-open dispatched");
+    assert.equal(o._isExecCircuitOpen("unraced"), true, "6th blocked while 5th probe is still within window");
+
+    // Advance past 30s probe window + 60s exponential backoff -> 6th half-open must be allowed (no permanent self-deadlock).
+    fakeNow += 30000 + 60000 + 1000;
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "unraced half-open must recover after timeout+backoff cooldown");
+    mode = "ok";
+    const u6 = await o._runGuardedExec(m.cx, "curl", [], {}, 5000, "u6", "other", { useRace: false });
+    assert.equal(u6.code, 0, "6th unraced half-open succeeds");
+    assert.equal(o._isExecCircuitOpen("unraced"), false, "unraced pool healthy after successful half-open");
+  } finally {
+    Date.now = realNow;
     o.close();
   }
 });

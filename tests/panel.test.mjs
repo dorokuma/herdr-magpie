@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { loadMod, storage, texts, find, hover, REPO, ROOT } from "./harness.mjs";
+import { loadMod, storage, texts, find, hover, tmpdir, REPO, ROOT } from "./harness.mjs";
 
 // the stage demo.json describes, as config.json's "demo": true loads it
 async function demo() {
@@ -4727,4 +4727,228 @@ test("PR24 regression: switch away from keyed gateway while .gw-auth write is in
     "chain-ordered wipe after the in-flight write leaves the previous gateway auth file empty",
   );
   o.close();
+});
+
+test("HERDR-03 regression: persistGatewaysConfig aborts overwriting corrupt config.json when backup write fails", async () => {
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  const corruptRaw = "{not-valid-json-keep-me";
+  const home = tmpdir("herdr03");
+  const cfgPath = pathMod.join(home, "mods/routing/config.json");
+  const bakPath = `${cfgPath}.bak`;
+  fsMod.mkdirSync(pathMod.dirname(cfgPath), { recursive: true });
+  fsMod.writeFileSync(cfgPath, corruptRaw, "utf8");
+  const writeCalls = [];
+  const m = await loadMod({
+    home,
+    readTextFile: async (p) => {
+      if (!fsMod.existsSync(p)) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; }
+      return fsMod.readFileSync(p, "utf8");
+    },
+    writeTextFile: async (p, text) => {
+      writeCalls.push(p);
+      if (p === bakPath) throw new Error("ENOSPC: no space left on device");
+      fsMod.mkdirSync(pathMod.dirname(p), { recursive: true });
+      fsMod.writeFileSync(p, text, "utf8");
+      return null;
+    },
+  });
+  const o = m.make({
+    loaded: true, offline: "", configReady: true,
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "url-new", kind: "url", name: "New", baseUrl: "https://new.example", explicitBaseUrl: true },
+    ],
+    activeGatewayId: "url-new",
+  });
+  o._gatewaysHydrated = true;
+  const saved = await o.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
+  assert.equal(saved, false, "persistGatewaysConfig returns false when backup write fails");
+  assert.equal(fsMod.readFileSync(cfgPath, "utf8"), corruptRaw, "original corrupt config.json is preserved untouched");
+  assert.equal(writeCalls.includes(cfgPath), false, "config.json writeTextFile is never attempted after backup failure");
+  assert.ok(m.notes.some((n) => n?.level === "warning"), "warnOnFailure emits a warning toast");
+  o.close();
+});
+
+test("HERDR-04 regression: credential files tighten permissions (0700 dir / 0600 files) best-effort and degrade gracefully", async () => {
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  const home = tmpdir("herdr04");
+  const chmodCalls = [];
+  const makeIo = () => ({
+    readTextFile: async (p) => {
+      if (!fsMod.existsSync(p)) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; }
+      return fsMod.readFileSync(p, "utf8");
+    },
+    writeTextFile: async (p, text) => {
+      fsMod.mkdirSync(pathMod.dirname(p), { recursive: true });
+      fsMod.writeFileSync(p, text, "utf8");
+      return null;
+    },
+  });
+
+  // 1) Unix: data/routing -> 0700, .gw-auth-*.curl / config.json / config.json.bak -> 0600
+  const m = await loadMod({
+    home,
+    window: () => ({ platform: "linux", visible: true }),
+    ...makeIo(),
+    exec: async (cmd, args = []) => {
+      if (cmd === "chmod") {
+        chmodCalls.push([...args]);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const o = m.make({
+    loaded: true, offline: "", configReady: true, activeGatewayId: "url-perm",
+    gateways: [
+      { id: "local", kind: "local", name: "Localhost", baseUrl: "http://127.0.0.1:3425" },
+      { id: "url-perm", kind: "url", name: "Perm", baseUrl: "https://perm.example", explicitBaseUrl: true, apiKey: "tok-test-perm" },
+    ],
+  });
+  o._gatewaysHydrated = true;
+  await o.prepareCurlAuthArgs("tok-test-perm", "url-perm");
+  const authPath = o._curlAuthFilePath("url-perm");
+  const dataDir = pathMod.join(home, "data/routing");
+  const cfgPath = pathMod.join(home, "mods/routing/config.json");
+  const bakPath = `${cfgPath}.bak`;
+  assert.ok(chmodCalls.some((a) => a[0] === "0700" && a[1] === "--" && a[2] === dataDir), "data/routing directory is chmod 0700");
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === authPath), ".gw-auth file is chmod 0600");
+  assert.equal(chmodCalls.some((a) => a[0] === "0700" && a[2] === pathMod.join(home, "mods/routing")), false, "mods/routing is never chmod 0700");
+
+  fsMod.mkdirSync(pathMod.dirname(cfgPath), { recursive: true });
+  fsMod.writeFileSync(cfgPath, "{corrupt", "utf8");
+  assert.equal(await o.persistGatewaysConfig({ allowOverwriteCorrupt: true }), true);
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === bakPath), "config.json.bak is chmod 0600");
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === cfgPath), "config.json is chmod 0600");
+  await o.clearCurlAuthFile({ gwId: "url-perm" });
+  assert.equal(fsMod.readFileSync(authPath, "utf8"), "", "clearCurlAuthFile still wipes by empty overwrite");
+  o.close();
+
+  // 2) Graceful degradation when chmod throws (unsupported sandbox/stub) or on Windows
+  const mDeg = await loadMod({
+    home: tmpdir("herdr04-deg"),
+    window: () => ({ platform: "linux", visible: true }),
+    ...makeIo(),
+    exec: async (cmd) => {
+      if (cmd === "chmod") throw new Error("chmod unavailable in sandbox");
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const oDeg = mDeg.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-deg" });
+  oDeg._gatewaysHydrated = true;
+  const authArgsDeg = await oDeg.prepareCurlAuthArgs("tok-deg", "url-deg");
+  assert.deepEqual(authArgsDeg, ["-K", oDeg._curlAuthFilePath("url-deg")], "chmod failure degrades gracefully");
+  assert.equal(await oDeg.persistGatewaysConfig({ allowOverwriteCorrupt: false }), true, "config save succeeds even if chmod throws");
+  oDeg.close();
+
+  let winChmod = 0;
+  const mWin = await loadMod({
+    home: tmpdir("herdr04-win"),
+    window: () => ({ platform: "windows", visible: true }),
+    ...makeIo(),
+    exec: async (cmd) => {
+      if (cmd === "chmod") winChmod += 1;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const oWin = mWin.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-win" });
+  await oWin.prepareCurlAuthArgs("tok-win", "url-win");
+  assert.equal(winChmod, 0, "Windows never invokes chmod");
+  oWin.close();
+
+  // 3) Hung (never-settling) chmod times out via raceWithTimeout without blocking auth/config chains or permanently disabling chmod
+  let hangChmod = true;
+  let chmodAttempts = 0;
+  const mHang = await loadMod({
+    home: tmpdir("herdr04-hang"),
+    window: () => ({ platform: "linux", visible: true }),
+    ...makeIo(),
+    exec: (cmd) => {
+      if (cmd === "chmod") {
+        chmodAttempts += 1;
+        if (hangChmod) return new Promise(() => {});
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+    },
+  });
+  const oHang = mHang.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-hang" });
+  oHang._gatewaysHydrated = true;
+  const flush = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
+  const authP = oHang.prepareCurlAuthArgs("tok-hang", "url-hang");
+  await flush();
+  mHang.cx.advance(3600);
+  await flush();
+  mHang.cx.advance(3600);
+  const authArgsHang = await authP;
+  assert.deepEqual(authArgsHang, ["-K", oHang._curlAuthFilePath("url-hang")], "hung chmod times out and lets prepareCurlAuthArgs complete");
+  assert.equal(Boolean(oHang._chmodUnavailable), false, "chmod timeout does not permanently disable future hardening");
+
+  const saveP = oHang.persistGatewaysConfig({ allowOverwriteCorrupt: false });
+  await flush();
+  mHang.cx.advance(3600);
+  assert.equal(await saveP, true, "hung chmod does not block persistGatewaysConfig");
+
+  hangChmod = false;
+  const attemptsBefore = chmodAttempts;
+  const okAfter = await oHang._hardenCredentialPerms(oHang._curlAuthFilePath("url-hang"), {
+    dirPath: pathMod.join(mHang.env.home, "data/routing"),
+  });
+  assert.equal(okAfter, true, "chmod hardening recovers after transient timeout");
+  assert.ok(chmodAttempts > attemptsBefore, "subsequent chmod call is still attempted");
+  oHang.close();
+});
+
+test("S-1 regression: close() rejects canceled chmod raceWithTimeout so _curlAuthChain wipes plaintext key immediately", async () => {
+  const fsMod = await import("node:fs");
+  const pathMod = await import("node:path");
+  let chmodStarted = false;
+  let unhandled = null;
+  const onUnhandled = (err) => { unhandled = err; };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const m = await loadMod({
+      home: tmpdir("s1-close-race"),
+      window: () => ({ platform: "linux", visible: true }),
+      writeTextFile: async (p, text) => {
+        fsMod.mkdirSync(pathMod.dirname(p), { recursive: true });
+        fsMod.writeFileSync(p, text, "utf8");
+        return null;
+      },
+      exec: (cmd) => {
+        if (cmd === "chmod") {
+          chmodStarted = true;
+          return new Promise(() => {}); // truly never settles
+        }
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      },
+    });
+    const o = m.make({ loaded: true, offline: "", configReady: true, activeGatewayId: "url-close-race" });
+    o._gatewaysHydrated = true;
+    const authPath = o._curlAuthFilePath("url-close-race");
+    const authVal = "tok-close-race-synthetic";
+    const prepP = o.prepareCurlAuthArgs(authVal, "url-close-race");
+    const flush = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+    await flush();
+    assert.equal(chmodStarted, true, "chmod is in flight before close()");
+    assert.ok(fsMod.readFileSync(authPath, "utf8").includes(authVal), "plaintext key written before chmod finishes");
+
+    // Do NOT advance(3500): close() must cancel and reject the pending race handle immediately.
+    const closeP = o.close();
+    const prepSettled = prepP.catch(() => {});
+    const outcome = await Promise.race([
+      Promise.resolve(closeP).then(() => "settled"),
+      new Promise((resolve) => setTimeout(() => resolve("hung"), 250)),
+    ]);
+    await flush();
+    await Promise.race([prepSettled, new Promise((resolve) => setTimeout(resolve, 100))]);
+    assert.equal(outcome, "settled", "close() wipePromise must settle immediately without advancing chmod timer");
+    assert.equal(fsMod.readFileSync(authPath, "utf8"), "", "plaintext .gw-auth-url-close-race.curl must be wiped empty");
+    assert.ok(!fsMod.readFileSync(authPath, "utf8").includes(authVal), "secret key must not remain on disk");
+    assert.equal(unhandled, null, `unexpected unhandledRejection: ${unhandled}`);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });

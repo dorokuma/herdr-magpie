@@ -814,7 +814,7 @@ export function offline(script, dir) {
 // exec() for a mod whose "GitHub" is a folder: the look for the latest release
 // answers `latest`, and the install script downloads from `dir`. Anything else
 // the mod might run is refused, so a test cannot reach the network by accident.
-export function offlineExec({ dir, latest, fail = false, releases, releasesFail = false } = {}) {
+export function offlineExec({ dir, latest, fail = false, releases, releasesFail = false, env } = {}) {
   const calls = [];
   const exec = async (cmd, args = [], opts = {}) => {
     calls.push([cmd, ...args]);
@@ -830,7 +830,7 @@ export function offlineExec({ dir, latest, fail = false, releases, releasesFail 
       const body = typeof releases === "function" ? releases() : (releases ?? []);
       return { code: 0, stdout: typeof body === "string" ? body : JSON.stringify(body), stderr: "" };
     }
-    if (cmd === "sh" && args[0] === "-c") return realExec("sh", ["-c", offline(args[1], dir)], opts);
+    if (cmd === "sh" && args[0] === "-c") return realExec("sh", ["-c", offline(args[1], dir)], env ? { ...opts, env } : opts);
     throw new Error(`offlineExec: unexpected command ${cmd} ${args.join(" ")}`);
   };
   exec.calls = calls;

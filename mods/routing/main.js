@@ -327,6 +327,24 @@ export default class Routing extends View {
     this._curlAuthWrittenByFile = new Map();
     this._curlAuthPending = 0;
     this._curlAuthChain = null;
+    this._execCircuitEpoch = 0;
+    this._guardedExecs = new Set();
+    this._unracedExecs = new Set();
+    this._pendingExecCount = 0;
+    this._pendingTraceExecs = 0;
+    this._pendingQuotaExecs = 0;
+    this._hungExecCount = 0;
+    this._pendingUnracedExecs = 0;
+    this._oldestPendingExecAt = 0;
+    this._circuitCooldownUntil = 0;
+    this._circuitBackoffLevel = 0;
+    this._circuitHalfOpenInFlight = false;
+    this._unracedCooldownUntil = 0;
+    this._unracedBackoffLevel = 0;
+    this._unracedHalfOpenInFlight = false;
+    this._unracedHalfOpenStartedAt = 0;
+    this._hardenedDirs = new Set();
+    this._chmodUnavailable = false;
     this._concurrency = null;
     this._concurrencyAt = 0;
     this._concurrencyInFlight = null;
@@ -789,36 +807,67 @@ export default class Routing extends View {
 
   /** @param {any} [cx] */
   _restartLiveLoops(cx) {
-    const nextPollEpoch = (this.pollEpoch = (this.pollEpoch || 0) + 1);
-    const nextQuotaEpoch = (this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1);
-    this.drainWaiters(this._tracePauseWaiters);
-    this.drainWaiters(this._quotaPauseWaiters);
-    this.wakeBackoff();
-    this.wakeQuotaSleep();
-    // A retired round's in-flight trace/quota fetch can never settle its finally
-    // block for this epoch: bump sequences and reset the flags here so a
-    // restarted loop is not blocked by stale in-flight state (mirrors switchTarget).
-    this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
-    this.traceInFlight = null;
-    this.traceBusy = false;
-    this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
-    this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
-    this.quotaInFlight = null;
-    this._quotaInFlightIsRefresh = false;
-    this.quotaBusy = false;
-    // Retire the old usage probe without dropping the cache or backoff.
-    this.retireUsageFetch();
-    if (this._closed || this.demo || checking?.()) return false;
+    if (this._closed || this.demo || checking?.()) {
+      this.pollEpoch = (this.pollEpoch || 0) + 1;
+      this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1;
+      this.drainWaiters(this._tracePauseWaiters);
+      this.drainWaiters(this._quotaPauseWaiters);
+      this.wakeBackoff();
+      this.wakeQuotaSleep();
+      this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
+      this.traceInFlight = null;
+      this.traceBusy = false;
+      this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+      this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
+      this.quotaInFlight = null;
+      this._quotaInFlightIsRefresh = false;
+      this.quotaBusy = false;
+      this.retireUsageFetch();
+      return false;
+    }
     const hostCx = this._pollCx || cx || this._asyncCx;
     const wantTrace = Boolean(this._livePolling || this._bootPollingRequested);
     const wantQuota = Boolean(this._quotaPolling || wantTrace);
+    const traceBlocked = wantTrace && Boolean(this._isExecCircuitOpen?.("trace"));
+    const quotaBlocked = wantQuota && Boolean(this._isExecCircuitOpen?.("quota"));
+    if ((wantTrace || wantQuota) && (Boolean(this._isExecCircuitOpen?.("all")) || ((!wantTrace || traceBlocked) && (!wantQuota || quotaBlocked)))) {
+      // Circuit breaker open: hold off spawning new loops while hung host execs
+      // remain unsettled; slots reopen automatically when they settle.
+      this.markPollActivity?.();
+      return false;
+    }
+    const restartTrace = wantTrace && !traceBlocked;
+    const restartQuota = wantQuota && !quotaBlocked;
+    const nextPollEpoch = (!wantTrace || restartTrace) ? (this.pollEpoch = (this.pollEpoch || 0) + 1) : this.pollEpoch;
+    const nextQuotaEpoch = (!wantQuota || restartQuota) ? (this.quotaPollEpoch = (this.quotaPollEpoch || 0) + 1) : this.quotaPollEpoch;
+    if (!wantTrace || restartTrace) {
+      this.drainWaiters(this._tracePauseWaiters);
+      this.wakeBackoff();
+      // A retired round's in-flight trace fetch can never settle its finally
+      // block for this epoch: bump sequences and reset the flags here so a
+      // restarted loop is not blocked by stale in-flight state (mirrors switchTarget).
+      this.traceRefreshSeq = (this.traceRefreshSeq || 0) + 1;
+      this.traceInFlight = null;
+      this.traceBusy = false;
+    }
+    if (!wantQuota || restartQuota) {
+      this.drainWaiters(this._quotaPauseWaiters);
+      this.wakeQuotaSleep();
+      this.quotaFetchSeq = (this.quotaFetchSeq || 0) + 1;
+      this._quotaBusySeq = (this._quotaBusySeq || 0) + 1;
+      this.quotaInFlight = null;
+      this._quotaInFlightIsRefresh = false;
+      this.quotaBusy = false;
+    }
+    // Retire the old usage probe without dropping the cache or backoff.
+    this.retireUsageFetch();
     if (!wantTrace && !wantQuota) return false;
-    if (wantTrace) {
+    if (restartTrace) {
       this._livePolling = true;
       this._pollCx = hostCx;
       void this.poll(hostCx, { epoch: nextPollEpoch }).catch(() => {});
     }
-    if (wantQuota) {
+    if (restartQuota) {
       void this.pollQuota(hostCx, { epoch: nextQuotaEpoch }).catch(() => {});
     }
     return true;
@@ -834,6 +883,7 @@ export default class Routing extends View {
         })()
       : null;
     this._closed = true;
+    this._resetExecCircuit?.();
     this._quotaActionSeq = (this._quotaActionSeq || 0) + 1;
     this._profileActionSeq = (this._profileActionSeq || 0) + 1;
     this._profilesFetchSeq = (this._profilesFetchSeq || 0) + 1;
@@ -1320,7 +1370,9 @@ export default class Routing extends View {
 
   /** @param {string} text */
   async _perfWriteLines(text) {
-    const path = `${appHome()}/mods/routing/debug-perf.log`;
+    // Store perf logs outside mods/routing/ so periodic writes never trigger
+    // the host's mod-directory hot-reload watcher (mirrors curl auth files).
+    const path = `${appHome()}/data/routing/debug-perf.log`;
     let expected = this._perfPrevText;
     if (typeof expected !== "string") {
       try { expected = await readTextFile(path); } catch (_) { expected = null; }

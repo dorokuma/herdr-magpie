@@ -1110,11 +1110,15 @@ export const quotaMethods = {
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return;
         const fetchQuotaUrl = async (url, isRefreshPost) => {
-          const r = await this.raceWithTimeout(cx, exec(
+          const r = await this._runGuardedExec(
+            cx,
             "curl",
-            ["-g", "--proto", "=http,https", "-sS", ...authArgs, ...(isRefreshPost ? ["-X", "POST"] : []), "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+            ["-g", "--proto", "=http,https", "-sS", ...authArgs, ...(isRefreshPost ? ["-X", "POST"] : []), "--connect-timeout", "5", "--max-time", "20", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
             startExecOpts,
-          ), 30000, "quota fetch");
+            30000,
+            "quota fetch",
+            "quota",
+          );
           if (this._closed || mySeq !== this.quotaFetchSeq || startEpoch !== this.targetEpoch) return null;
           return parseCurlJsonResponse(r);
         };
@@ -1182,6 +1186,9 @@ export const quotaMethods = {
         } else if (quotasChanged || iconsChanged || plansChanged || !silent) {
           this._stageDirtyOnShow = true;
         }
+      } catch (err) {
+        if (this._closed && /** @type {any} */ (err)?.aborted) return;
+        throw err;
       } finally {
         if (mySeq === this.quotaFetchSeq) {
           this.quotaInFlight = null;
@@ -1320,11 +1327,15 @@ export const quotaMethods = {
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (!canCommit()) return null;
         // A host exec that never settles must not pin usageInFlight forever.
-        const r = await this.raceWithTimeout(cx, exec(
+        const r = await this._runGuardedExec(
+          cx,
           "curl",
-          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
+          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--connect-timeout", "5", "--max-time", "12", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", usageUrl],
           startExecOpts,
-        ), USAGE_FETCH_RACE_MS, "usage fetch");
+          USAGE_FETCH_RACE_MS,
+          "usage fetch",
+          "other",
+        );
         if (!canCommit()) return null;
         const d = parseCurlJsonResponse(r);
         // Require the requested period and at least one numeric core metric:
@@ -1649,11 +1660,15 @@ export const quotaMethods = {
         const maybeAuth = this.prepareCurlAuthArgs ? this.prepareCurlAuthArgs(startApiKey, startGwId) : [];
         const authArgs = Array.isArray(maybeAuth) ? maybeAuth : await maybeAuth;
         if (this._closed || startEpoch !== this.targetEpoch) return null;
-        const r = await this.raceWithTimeout(cx, exec(
+        const r = await this._runGuardedExec(
+          cx,
           "curl",
-          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
+          ["-g", "--proto", "=http,https", "-sS", ...authArgs, "--connect-timeout", "5", "--max-time", "15", "-w", `${CURL_STATUS_MARKER}%{http_code}`, "--", url],
           startExecOpts,
-        ), 22000, "quota history fetch");
+          22000,
+          "quota history fetch",
+          "other",
+        );
         if (this._closed || startEpoch !== this.targetEpoch) return null;
         const d = parseCurlJsonResponse(r);
         if (!Array.isArray(d?.data)) return null;
