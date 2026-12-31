@@ -2548,6 +2548,7 @@ test("S4-2 regression: sync_user_files replaces read-only 0555 user subdirectori
     env: { ...process.env, HOME: home, PATH: withPosixPath(process.env.PATH), HM_SKIP_HERDR_CHECK: "1" },
     encoding: "utf8",
   };
+  let chownTree = () => {};
   if (isRoot) {
     const nobodyUid = 65534;
     const nobodyGid = 65534;
@@ -2559,7 +2560,7 @@ test("S4-2 regression: sync_user_files replaces read-only 0555 user subdirectori
         else if (ent.isFile()) fs.chmodSync(p, 0o644);
       }
     };
-    const chownTree = (root) => {
+    chownTree = (root) => {
       fs.chownSync(root, nobodyUid, nobodyGid);
       for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
         const p = path.join(root, ent.name);
@@ -2586,6 +2587,38 @@ test("S4-2 regression: sync_user_files replaces read-only 0555 user subdirectori
     fs.readdirSync(path.join(home, "mods")).filter((n) => n.includes(".staging.") || n.includes(".prev.")),
     [],
     "no staging or prev backup dirs left behind after update with 0555 subdir",
+  );
+
+  // Rollback before UPDATE_OK=1 with 0555 subdirs must unlock and remove .failed.* dirs as non-root.
+  const homeRb = tmpdir("s4-2-ro-rollback");
+  const rRb = oldInstall(homeRb, "0.0.1");
+  const tRb = path.join(homeRb, "mods", "tabs-routing");
+  const roRbR = path.join(rRb, "icons", "private-cache");
+  const roRbT = path.join(tRb, "private-cache");
+  fs.mkdirSync(roRbR, { recursive: true });
+  fs.mkdirSync(roRbT, { recursive: true });
+  fs.writeFileSync(path.join(roRbR, "keep.bin"), "ro-bytes");
+  fs.writeFileSync(path.join(roRbT, "keep.bin"), "ro-t-bytes");
+  t.after(() => unlockTree(homeRb));
+  const rbOpts = { ...runOpts, env: { ...runOpts.env, HOME: homeRb } };
+  if (isRoot) chownTree(homeRb);
+  fs.chmodSync(roRbR, 0o555);
+  fs.chmodSync(roRbT, 0o555);
+  const mRb = await loadMod({ home: homeRb });
+  const rawRb = offline(mRb.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const rbScript = rawRb.replace("UPDATE_OK=1", "exit 42\nUPDATE_OK=1");
+  assert.notEqual(rbScript, rawRb, "fault injection point UPDATE_OK=1 found");
+  const resRb = spawnSync("sh", ["-c", rbScript], rbOpts);
+  assert.equal(resRb.status, 42, `rollback fault exit: ${resRb.stderr}`);
+  assert.equal(fs.readFileSync(path.join(rRb, "VERSION"), "utf8").trim(), "0.0.1", "routing VERSION rolled back");
+  assert.equal(fs.readFileSync(path.join(roRbR, "keep.bin"), "utf8"), "ro-bytes", "routing 0555 subdir restored");
+  assert.equal(fs.readFileSync(path.join(roRbT, "keep.bin"), "utf8"), "ro-t-bytes", "tabs-routing 0555 subdir restored");
+  assert.equal(fs.statSync(roRbR).mode & 0o777, 0o555, "routing 0555 mode preserved");
+  assert.equal(fs.statSync(roRbT).mode & 0o777, 0o555, "tabs-routing 0555 mode preserved");
+  assert.deepEqual(
+    fs.readdirSync(path.join(homeRb, "mods")).filter((n) => /\.(staging|prev|failed)\./.test(n)),
+    [],
+    "no staging, prev, or failed dirs left behind after rollback with 0555 subdirs",
   );
 });
 
