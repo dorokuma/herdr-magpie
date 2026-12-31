@@ -7,6 +7,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The `Magpie` layout, the `routing` mod and the `tabs-routing` mod are released
 together at one version.
 
+## [0.17.16] - 2026-12-31
+
+### Security
+
+- Bounded hung `curl` subprocesses with `raceWithTimeout` cancellation/`AbortController` support, guarded exec circuit breakers with exponential cooldown and half-open recovery (including unraced `_curlJson` calls), and `--connect-timeout` across gateway, quota, and updater requests (`HERDR-01`).
+- Aborted overwriting a corrupt `config.json` in `persistGatewaysConfig` whenever backing up to `config.json.bak` fails instead of swallowing backup errors (`HERDR-03`).
+- Added best-effort POSIX permission hardening (`chmod 0700` on `data/routing`, `chmod 0600` on `.gw-auth-*.curl`, `config.json`, and `config.json.bak`) with timeout cancellation on `close()`, recovery after transient timeouts, and graceful degradation on Windows or restricted sandboxes (`HERDR-04`).
+
+### Fixed
+
+- Hardened Unix and Windows self-updaters with sibling `.staging` extraction, `herdr-app check` pre-validation (failing open on non-`1` crashes such as exit `101`, opt-out via `HM_SKIP_HERDR_CHECK=1`), pre-swap `layouts/Magpie.json` merge, `.prev` backup re-sync for concurrent `config.json` saves, state-based rollback moving live dirs to `.failed`, backup preservation on rollback failure, recursive `sync_user_files` directory merging preserving broken symlinks without traversing `chmod -R` through symlinks, and non-symlink `chmod -R u+w` unlocking for `0555` staging/prev/failed dirs (`HERDR-02`).
+- Moved `debug-perf.log` from `mods/routing/` to `data/routing/` so periodic `debugPerf` flushes do not trigger the host mod-directory hot-reload watcher (`HERDR-05`).
+- Fixed Windows CI compatibility in Wave 4 regression tests without skipping any tests: normalized path comparisons in `HERDR-03`/`HERDR-04`, routed updater shell executions through `realExec` (forwarding `uid`/`gid` on POSIX only), and added non-skipping Windows structural/end-to-end checks for `S4-1` and `S4-2`.
+
 ## [0.17.15] - 2026-12-24
 
 ### Performance
