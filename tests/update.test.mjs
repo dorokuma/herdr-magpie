@@ -2465,6 +2465,130 @@ test("S-4 regression: sync_user_files recursively merges shared subdirectories w
   assert.match(ps, /Sync-UserFiles \$_\.FullName \$dstItem \$relItem/, "Windows Sync-UserFiles recurses into shared directories");
 });
 
+test("S4-1 regression: sync_user_files preserves broken symlinks and does not chmod through symlinks", async (t) => {
+  const dir = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// new routing\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/routing/icons/a.svg": "<svg>new</svg>\n",
+    "mods/tabs-routing/main.js": "// new tabs\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+  const home = tmpdir("s4-1-symlinks");
+  const extRoDir = tmpdir("s4-1-ext-ro");
+  const extRoFile = path.join(extRoDir, "ext.txt");
+  fs.writeFileSync(extRoFile, "external");
+  fs.chmodSync(extRoFile, 0o444);
+  fs.chmodSync(extRoDir, 0o555);
+  t.after(() => {
+    try { fs.chmodSync(extRoDir, 0o755); } catch {}
+    try { fs.chmodSync(extRoFile, 0o644); } catch {}
+  });
+
+  const r = oldInstall(home, "0.0.1");
+  const iconsDir = path.join(r, "icons");
+  fs.mkdirSync(iconsDir, { recursive: true });
+  const userLink = path.join(iconsDir, "user-link");
+  const topLink = path.join(r, "top-link");
+  const extLink = path.join(iconsDir, "ext-ro-link");
+  fs.symlinkSync("/nonexistent/target-a", userLink);
+  fs.symlinkSync("/nonexistent/target-b", topLink);
+  fs.symlinkSync(extRoDir, extLink);
+
+  const stub = stubHerdrApp();
+  const m = await loadMod({ home });
+  const script = offline(m.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const res = spawnSync("sh", ["-c", script], {
+    env: { ...process.env, HOME: home, PATH: stub.PATH },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, `update failed: ${res.stderr}`);
+  assert.equal(fs.lstatSync(userLink).isSymbolicLink(), true, "broken symlink inside icons/ preserved");
+  assert.equal(fs.readlinkSync(userLink), "/nonexistent/target-a", "icons/user-link target unchanged");
+  assert.equal(fs.lstatSync(topLink).isSymbolicLink(), true, "broken symlink at top level preserved");
+  assert.equal(fs.readlinkSync(topLink), "/nonexistent/target-b", "top-link target unchanged");
+  assert.equal(fs.lstatSync(extLink).isSymbolicLink(), true, "symlink to external read-only dir preserved");
+  assert.equal(fs.readlinkSync(extLink), extRoDir, "ext-ro-link target unchanged");
+  assert.equal(fs.statSync(extRoDir).mode & 0o777, 0o555, "external read-only dir mode untouched");
+  assert.equal(fs.statSync(extRoFile).mode & 0o777, 0o444, "external read-only file mode untouched");
+});
+
+test("S4-2 regression: sync_user_files replaces read-only 0555 user subdirectories on resync as non-root", async (t) => {
+  const dir = fakeRelease("9.9.9", {
+    "mods/routing/main.js": "// new routing\n",
+    "mods/routing/VERSION": "9.9.9\n",
+    "mods/routing/icons/a.svg": "<svg>new</svg>\n",
+    "mods/tabs-routing/main.js": "// new tabs\n",
+    "layouts/Magpie.json": "{}\n",
+  });
+  const home = tmpdir("s4-2-readonly");
+  const r = oldInstall(home, "0.0.1");
+  const roDir = path.join(r, "icons", "private-cache");
+  const roFile = path.join(roDir, "keep.bin");
+  fs.mkdirSync(roDir, { recursive: true });
+  fs.writeFileSync(roFile, "ro-bytes");
+
+  const unlockTree = (root) => {
+    let entries;
+    try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const p = path.join(root, ent.name);
+      if (ent.isDirectory()) {
+        try { fs.chmodSync(p, 0o755); } catch {}
+        unlockTree(p);
+      }
+    }
+  };
+  t.after(() => {
+    unlockTree(home);
+  });
+
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const runOpts = {
+    env: { ...process.env, HOME: home, PATH: withPosixPath(process.env.PATH), HM_SKIP_HERDR_CHECK: "1" },
+    encoding: "utf8",
+  };
+  if (isRoot) {
+    const nobodyUid = 65534;
+    const nobodyGid = 65534;
+    const chmodWorldReadable = (root) => {
+      fs.chmodSync(root, 0o755);
+      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+        const p = path.join(root, ent.name);
+        if (ent.isDirectory()) chmodWorldReadable(p);
+        else if (ent.isFile()) fs.chmodSync(p, 0o644);
+      }
+    };
+    const chownTree = (root) => {
+      fs.chownSync(root, nobodyUid, nobodyGid);
+      for (const ent of fs.readdirSync(root, { withFileTypes: true })) {
+        const p = path.join(root, ent.name);
+        if (ent.isSymbolicLink()) fs.lchownSync(p, nobodyUid, nobodyGid);
+        else if (ent.isDirectory()) chownTree(p);
+        else fs.chownSync(p, nobodyUid, nobodyGid);
+      }
+    };
+    chmodWorldReadable(dir);
+    chownTree(home);
+    runOpts.uid = nobodyUid;
+    runOpts.gid = nobodyGid;
+  }
+
+  fs.chmodSync(roDir, 0o555);
+  const m = await loadMod({ home });
+  const script = offline(m.make({ configReady: true }).updateScript("9.9.9"), dir);
+  const res = spawnSync("sh", ["-c", script], runOpts);
+  assert.equal(res.status, 0, `update failed as non-root: ${res.stderr}`);
+  assert.equal(fs.readFileSync(path.join(r, "VERSION"), "utf8").trim(), "9.9.9", "VERSION updated");
+  assert.equal(fs.readFileSync(roFile, "utf8"), "ro-bytes", "read-only subdir content preserved");
+  assert.equal(fs.statSync(roDir).mode & 0o777, 0o555, "read-only subdir mode 0555 preserved");
+  assert.deepEqual(
+    fs.readdirSync(path.join(home, "mods")).filter((n) => n.includes(".staging.") || n.includes(".prev.")),
+    [],
+    "no staging or prev backup dirs left behind after update with 0555 subdir",
+  );
+});
+
 test("installAt defaults to offline herdr-app PATH stub with isolated HOME", async () => {
   const dir = packTree();
   const t = await installAt("0.0.1", { dir, latest: V });
