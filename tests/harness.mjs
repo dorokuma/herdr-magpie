@@ -419,6 +419,11 @@ export function realExec(cmd, args = [], opts = {}) {
   const baseEnv = opts.env || process.env;
   const addPosix = isPosixShell && Boolean(GIT_USR_BIN);
   const env = (opts.env || addPosix) ? normalizeSpawnEnv(baseEnv, addPosix) : baseEnv;
+  const spawnOpts = { encoding: "utf8", timeout: opts.timeout, env };
+  if (process.platform !== "win32") {
+    if (opts.uid !== undefined) spawnOpts.uid = opts.uid;
+    if (opts.gid !== undefined) spawnOpts.gid = opts.gid;
+  }
   // On Win32, passing `-c <script>` through CreateProcessW into MSYS2 sh/bash
   // runs Cygwin CRT argument quoting (`dcrt0.cc`), which collapses `\\` inside
   // double-quoted argv strings before `sh` parses the script. Feeding the raw
@@ -429,13 +434,13 @@ export function realExec(cmd, args = [], opts = {}) {
     try {
       const scriptFile = path.join(scriptDir, "cmd.sh");
       fs.writeFileSync(scriptFile, args[1], "utf8");
-      const r = spawnSync(actualCmd, [scriptFile.replace(/\\/g, "/")], { encoding: "utf8", timeout: opts.timeout, env });
+      const r = spawnSync(actualCmd, [scriptFile.replace(/\\/g, "/")], spawnOpts);
       return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || String(r.error || "") });
     } finally {
       removeTmpdir(scriptDir);
     }
   }
-  const r = spawnSync(actualCmd, args, { encoding: "utf8", timeout: opts.timeout, env });
+  const r = spawnSync(actualCmd, args, spawnOpts);
   return Promise.resolve({ code: r.status ?? 1, stdout: r.stdout || "", stderr: r.stderr || String(r.error || "") });
 }
 

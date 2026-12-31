@@ -4736,6 +4736,7 @@ test("HERDR-03 regression: persistGatewaysConfig aborts overwriting corrupt conf
   const home = tmpdir("herdr03");
   const cfgPath = pathMod.join(home, "mods/routing/config.json");
   const bakPath = `${cfgPath}.bak`;
+  const norm = (p) => pathMod.normalize(String(p));
   fsMod.mkdirSync(pathMod.dirname(cfgPath), { recursive: true });
   fsMod.writeFileSync(cfgPath, corruptRaw, "utf8");
   const writeCalls = [];
@@ -4747,7 +4748,7 @@ test("HERDR-03 regression: persistGatewaysConfig aborts overwriting corrupt conf
     },
     writeTextFile: async (p, text) => {
       writeCalls.push(p);
-      if (p === bakPath) throw new Error("ENOSPC: no space left on device");
+      if (norm(p) === norm(bakPath)) throw new Error("ENOSPC: no space left on device");
       fsMod.mkdirSync(pathMod.dirname(p), { recursive: true });
       fsMod.writeFileSync(p, text, "utf8");
       return null;
@@ -4765,7 +4766,7 @@ test("HERDR-03 regression: persistGatewaysConfig aborts overwriting corrupt conf
   const saved = await o.persistGatewaysConfig({ allowOverwriteCorrupt: true, warnOnFailure: true });
   assert.equal(saved, false, "persistGatewaysConfig returns false when backup write fails");
   assert.equal(fsMod.readFileSync(cfgPath, "utf8"), corruptRaw, "original corrupt config.json is preserved untouched");
-  assert.equal(writeCalls.includes(cfgPath), false, "config.json writeTextFile is never attempted after backup failure");
+  assert.equal(writeCalls.some((p) => norm(p) === norm(cfgPath)), false, "config.json writeTextFile is never attempted after backup failure");
   assert.ok(m.notes.some((n) => n?.level === "warning"), "warnOnFailure emits a warning toast");
   o.close();
 });
@@ -4810,18 +4811,19 @@ test("HERDR-04 regression: credential files tighten permissions (0700 dir / 0600
   o._gatewaysHydrated = true;
   await o.prepareCurlAuthArgs("tok-test-perm", "url-perm");
   const authPath = o._curlAuthFilePath("url-perm");
+  const norm = (p) => pathMod.normalize(String(p));
   const dataDir = pathMod.join(home, "data/routing");
   const cfgPath = pathMod.join(home, "mods/routing/config.json");
   const bakPath = `${cfgPath}.bak`;
-  assert.ok(chmodCalls.some((a) => a[0] === "0700" && a[1] === "--" && a[2] === dataDir), "data/routing directory is chmod 0700");
-  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === authPath), ".gw-auth file is chmod 0600");
-  assert.equal(chmodCalls.some((a) => a[0] === "0700" && a[2] === pathMod.join(home, "mods/routing")), false, "mods/routing is never chmod 0700");
+  assert.ok(chmodCalls.some((a) => a[0] === "0700" && a[1] === "--" && norm(a[2]) === norm(dataDir)), "data/routing directory is chmod 0700");
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && norm(a[2]) === norm(authPath)), ".gw-auth file is chmod 0600");
+  assert.equal(chmodCalls.some((a) => a[0] === "0700" && norm(a[2]) === norm(pathMod.join(home, "mods/routing"))), false, "mods/routing is never chmod 0700");
 
   fsMod.mkdirSync(pathMod.dirname(cfgPath), { recursive: true });
   fsMod.writeFileSync(cfgPath, "{corrupt", "utf8");
   assert.equal(await o.persistGatewaysConfig({ allowOverwriteCorrupt: true }), true);
-  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === bakPath), "config.json.bak is chmod 0600");
-  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && a[2] === cfgPath), "config.json is chmod 0600");
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && norm(a[2]) === norm(bakPath)), "config.json.bak is chmod 0600");
+  assert.ok(chmodCalls.some((a) => a[0] === "0600" && a[1] === "--" && norm(a[2]) === norm(cfgPath)), "config.json is chmod 0600");
   await o.clearCurlAuthFile({ gwId: "url-perm" });
   assert.equal(fsMod.readFileSync(authPath, "utf8"), "", "clearCurlAuthFile still wipes by empty overwrite");
   o.close();
